@@ -1,0 +1,10 @@
+{
+  "profiles": {
+    "FrostSSH (Package)": {
+      "commandName": "MsixPackage"
+    },
+    "FrostSSH (Unpackaged)": {
+      "commandName": "Project"
+    }
+  }
+}

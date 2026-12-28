@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<Page
+    x:Class="FrostSSH.Pages.AboutPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <ScrollViewer Padding="24,16,24,24">
+        <StackPanel Spacing="16" MaxWidth="720" HorizontalAlignment="Left">
+            <StackPanel Orientation="Horizontal" Spacing="14">
+                <Image
+                    Width="64"
+                    Height="64"
+                    Source="ms-appx:///Assets/Square150x150Logo.scale-200.png"
+                    Stretch="Uniform" />
+                <StackPanel VerticalAlignment="Center" Spacing="2">
+                    <TextBlock Style="{StaticResource TitleTextBlockStyle}" Text="FrostSSH" />
+                    <TextBlock Text="Modern WinUI 3 SSH Client, Encrypted Vault, SCP GUI &amp; Tunnel Manager" Opacity="0.75" />
+                </StackPanel>
+            </StackPanel>
+
+            <Border
+                Padding="18"
+                CornerRadius="8"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1">
+                <StackPanel Spacing="8">
+                    <TextBlock Text="Included Capabilities" FontSize="16" FontWeight="SemiBold" />
+                    <TextBlock Text="• Multi-tabbed SSH Terminal powered by bundled offline xterm.js + WebView2 with support for xterm-256color, xterm, vt100, vt220, ansi, screen-256color, tmux-256color, linux, dumb, and custom TERM values." TextWrapping="WrapWholeWords" />
+                    <TextBlock Text="• Windows DPAPI Encrypted Secrets Vault storing SSH passwords, private/public keys, and optional key passphrases scoped to your Windows user account." TextWrapping="WrapWholeWords" />
+                    <TextBlock Text="• Built-in OpenSSH Key Pair Generator supporting Ed25519, RSA (2048/3072/4096), and ECDSA (P-256/P-384/P-521) with optional bcrypt + AES-256-CTR passphrase encryption, import, and disk export." TextWrapping="WrapWholeWords" />
+                    <TextBlock Text="• Dual-pane SCP / SFTP File Transfer GUI with real-time progress and automatic SSH fallback browsing for SCP-only servers." TextWrapping="WrapWholeWords" />
+                    <TextBlock Text="• Optional SSH Tunnel Manager for Local (-L), Remote (-R), and Dynamic SOCKS5 (-D) port forwarding, standalone or auto-started per host." TextWrapping="WrapWholeWords" />
+                    <TextBlock Text="• Host Key Verification (TOFU) with SHA-256 fingerprint pinning and host key change warnings." TextWrapping="WrapWholeWords" />
+                </StackPanel>
+            </Border>
+
+            <TextBlock x:Name="VaultPathInfo" FontSize="12" Opacity="0.7" IsTextSelectionEnabled="True" />
+        </StackPanel>
+    </ScrollViewer>
+</Page>

@@ -1,0 +1,374 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<Page
+    x:Class="FrostSSH.Pages.HostsPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <Grid Padding="24,16,24,20" RowSpacing="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Page Header -->
+        <Grid Grid.Row="0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Spacing="2">
+                <TextBlock Style="{StaticResource TitleTextBlockStyle}" Text="Hosts" />
+                <TextBlock Text="Connect quickly or manage saved SSH servers, credentials, and terminal profiles." Opacity="0.7" />
+            </StackPanel>
+            <Button
+                Grid.Column="1"
+                VerticalAlignment="Center"
+                Style="{StaticResource AccentButtonStyle}"
+                Click="AddHost_Click">
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <FontIcon Glyph="&#xE710;" FontSize="14" />
+                    <TextBlock Text="New Host" />
+                </StackPanel>
+            </Button>
+        </Grid>
+
+        <!-- Quick Connect Card -->
+        <Border
+            Grid.Row="1"
+            Padding="16"
+            CornerRadius="8"
+            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+            BorderThickness="1">
+            <StackPanel Spacing="10">
+                <TextBlock Text="Quick Connect" FontWeight="SemiBold" />
+                <Grid ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="2*" />
+                        <ColumnDefinition Width="90" />
+                        <ColumnDefinition Width="1.2*" />
+                        <ColumnDefinition Width="180" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <TextBox x:Name="QuickHostBox" Header="Hostname / IP" PlaceholderText="192.168.1.10 or server.example.com" />
+                    <NumberBox x:Name="QuickPortBox" Grid.Column="1" Header="Port" Value="22" Minimum="1" Maximum="65535" SpinButtonPlacementMode="Compact" />
+                    <TextBox x:Name="QuickUserBox" Grid.Column="2" Header="Username" PlaceholderText="root" />
+                    <ComboBox x:Name="QuickTermBox" Grid.Column="3" Header="Terminal Type" HorizontalAlignment="Stretch" />
+                    <Button
+                        Grid.Column="4"
+                        VerticalAlignment="Bottom"
+                        Style="{StaticResource AccentButtonStyle}"
+                        Click="QuickConnect_Click">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon Glyph="&#xE756;" FontSize="14" />
+                            <TextBlock Text="Connect" />
+                        </StackPanel>
+                    </Button>
+                </Grid>
+            </StackPanel>
+        </Border>
+
+        <!-- Search, Count & View Mode Bar -->
+        <Grid Grid.Row="2" ColumnSpacing="12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <AutoSuggestBox
+                x:Name="SearchBox"
+                PlaceholderText="Search hosts by name, hostname, user, or group..."
+                QueryIcon="Find"
+                TextChanged="SearchBox_TextChanged" />
+            <TextBlock
+                x:Name="HostCountText"
+                Grid.Column="1"
+                VerticalAlignment="Center"
+                Opacity="0.7" />
+            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                <ToggleButton
+                    x:Name="ListViewToggle"
+                    Padding="8,6"
+                    Click="ViewModeToggle_Click"
+                    Tag="List"
+                    ToolTipService.ToolTip="List view">
+                    <FontIcon Glyph="&#xE8FD;" FontSize="14" />
+                </ToggleButton>
+                <ToggleButton
+                    x:Name="CompactViewToggle"
+                    Padding="8,6"
+                    Click="ViewModeToggle_Click"
+                    Tag="Compact"
+                    ToolTipService.ToolTip="Compact list view">
+                    <FontIcon Glyph="&#xE71D;" FontSize="14" />
+                </ToggleButton>
+                <ToggleButton
+                    x:Name="TileViewToggle"
+                    Padding="8,6"
+                    Click="ViewModeToggle_Click"
+                    Tag="Tiles"
+                    ToolTipService.ToolTip="Tile view">
+                    <FontIcon Glyph="&#xF0E2;" FontSize="14" />
+                </ToggleButton>
+            </StackPanel>
+        </Grid>
+
+        <!-- Saved Hosts Views (List / Compact / Tiles) -->
+        <Grid Grid.Row="3">
+            <!-- Standard List View -->
+            <ListView
+                x:Name="HostsListView"
+                SelectionMode="None"
+                DoubleTapped="HostsListView_DoubleTapped">
+                <ListView.ItemContainerStyle>
+                    <Style TargetType="ListViewItem">
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        <Setter Property="Padding" Value="0,4" />
+                    </Style>
+                </ListView.ItemContainerStyle>
+                <ListView.ItemTemplate>
+                    <DataTemplate>
+                        <Border
+                            Padding="16,12"
+                            CornerRadius="8"
+                            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                            BorderThickness="1">
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <Border
+                                    Width="40"
+                                    Height="40"
+                                    CornerRadius="8"
+                                    Background="{ThemeResource AccentFillColorDefaultBrush}"
+                                    VerticalAlignment="Center">
+                                    <FontIcon Glyph="&#xE977;" Foreground="White" FontSize="18" />
+                                </Border>
+
+                                <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="15" />
+                                        <Border Padding="6,2" CornerRadius="4" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                                            <TextBlock Text="{Binding Group}" FontSize="11" Opacity="0.85" />
+                                        </Border>
+                                        <Border Padding="6,2" CornerRadius="4" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                                            <TextBlock Text="{Binding TerminalType}" FontSize="11" FontFamily="Cascadia Mono, Consolas" />
+                                        </Border>
+                                    </StackPanel>
+                                    <StackPanel Orientation="Horizontal" Spacing="12">
+                                        <TextBlock Text="{Binding Endpoint}" FontFamily="Cascadia Mono, Consolas" FontSize="12" Opacity="0.75" />
+                                        <TextBlock Text="{Binding AuthSummary}" FontSize="12" Opacity="0.75" />
+                                        <TextBlock Text="{Binding TunnelSummary}" FontSize="12" Opacity="0.75" />
+                                    </StackPanel>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <Button Style="{StaticResource AccentButtonStyle}" Tag="{Binding Id}" Click="ConnectHost_Click" ToolTipService.ToolTip="Open SSH Terminal">
+                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                            <FontIcon Glyph="&#xE756;" FontSize="13" />
+                                            <TextBlock Text="Terminal" />
+                                        </StackPanel>
+                                    </Button>
+                                    <Button Tag="{Binding Id}" Click="OpenScpHost_Click" ToolTipService.ToolTip="Open SCP File Transfer">
+                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                            <FontIcon Glyph="&#xE8F1;" FontSize="13" />
+                                            <TextBlock Text="SCP" />
+                                        </StackPanel>
+                                    </Button>
+                                    <Button Tag="{Binding Id}" Click="EditHost_Click" ToolTipService.ToolTip="Edit Host">
+                                        <FontIcon Glyph="&#xE70F;" FontSize="13" />
+                                    </Button>
+                                    <Button Tag="{Binding Id}" Click="DeleteHost_Click" ToolTipService.ToolTip="Delete Host">
+                                        <FontIcon Glyph="&#xE74D;" FontSize="13" />
+                                    </Button>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+                    </DataTemplate>
+                </ListView.ItemTemplate>
+            </ListView>
+
+            <!-- Compact List View -->
+            <ListView
+                x:Name="CompactHostsListView"
+                SelectionMode="None"
+                Visibility="Collapsed"
+                DoubleTapped="HostsListView_DoubleTapped">
+                <ListView.ItemContainerStyle>
+                    <Style TargetType="ListViewItem">
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        <Setter Property="MinHeight" Value="36" />
+                        <Setter Property="Padding" Value="0,2" />
+                    </Style>
+                </ListView.ItemContainerStyle>
+                <ListView.ItemTemplate>
+                    <DataTemplate>
+                        <Border
+                            Padding="10,6"
+                            CornerRadius="6"
+                            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                            BorderThickness="1">
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="1.2*" />
+                                    <ColumnDefinition Width="1.5*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <FontIcon Glyph="&#xE977;" FontSize="14" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" VerticalAlignment="Center" />
+
+                                <TextBlock Grid.Column="1" Text="{Binding Name}" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+
+                                <TextBlock Grid.Column="2" Text="{Binding Endpoint}" FontFamily="Cascadia Mono, Consolas" FontSize="12" Opacity="0.75" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+
+                                <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <Border Padding="5,1" CornerRadius="4" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                                        <TextBlock Text="{Binding Group}" FontSize="11" Opacity="0.85" />
+                                    </Border>
+                                    <Border Padding="5,1" CornerRadius="4" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                                        <TextBlock Text="{Binding TerminalType}" FontSize="11" FontFamily="Cascadia Mono, Consolas" />
+                                    </Border>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                    <Button Style="{StaticResource AccentButtonStyle}" Padding="7,4" Tag="{Binding Id}" Click="ConnectHost_Click" ToolTipService.ToolTip="Open SSH Terminal">
+                                        <FontIcon Glyph="&#xE756;" FontSize="12" />
+                                    </Button>
+                                    <Button Padding="7,4" Tag="{Binding Id}" Click="OpenScpHost_Click" ToolTipService.ToolTip="Open SCP File Transfer">
+                                        <FontIcon Glyph="&#xE8F1;" FontSize="12" />
+                                    </Button>
+                                    <Button Padding="7,4" Tag="{Binding Id}" Click="EditHost_Click" ToolTipService.ToolTip="Edit Host">
+                                        <FontIcon Glyph="&#xE70F;" FontSize="12" />
+                                    </Button>
+                                    <Button Padding="7,4" Tag="{Binding Id}" Click="DeleteHost_Click" ToolTipService.ToolTip="Delete Host">
+                                        <FontIcon Glyph="&#xE74D;" FontSize="12" />
+                                    </Button>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+                    </DataTemplate>
+                </ListView.ItemTemplate>
+            </ListView>
+
+            <!-- Tile View -->
+            <GridView
+                x:Name="HostsTileView"
+                SelectionMode="None"
+                Visibility="Collapsed"
+                DoubleTapped="HostsListView_DoubleTapped">
+                <GridView.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <ItemsWrapGrid Orientation="Horizontal" />
+                    </ItemsPanelTemplate>
+                </GridView.ItemsPanel>
+                <GridView.ItemContainerStyle>
+                    <Style TargetType="GridViewItem">
+                        <Setter Property="Margin" Value="0,0,10,10" />
+                    </Style>
+                </GridView.ItemContainerStyle>
+                <GridView.ItemTemplate>
+                    <DataTemplate>
+                        <Border
+                            Width="280"
+                            Padding="14"
+                            CornerRadius="8"
+                            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                            BorderThickness="1">
+                            <Grid RowSpacing="10">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <!-- Top Row: Icon + Name + Group -->
+                                <Grid ColumnSpacing="10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Border
+                                        Width="36"
+                                        Height="36"
+                                        CornerRadius="8"
+                                        Background="{ThemeResource AccentFillColorDefaultBrush}"
+                                        VerticalAlignment="Center">
+                                        <FontIcon Glyph="&#xE977;" Foreground="White" FontSize="16" />
+                                    </Border>
+                                    <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="14" TextTrimming="CharacterEllipsis" />
+                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                            <Border Padding="5,1" CornerRadius="4" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                                                <TextBlock Text="{Binding Group}" FontSize="10" Opacity="0.85" />
+                                            </Border>
+                                            <Border Padding="5,1" CornerRadius="4" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                                                <TextBlock Text="{Binding TerminalType}" FontSize="10" FontFamily="Cascadia Mono, Consolas" />
+                                            </Border>
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Grid>
+
+                                <!-- Middle Row: Endpoint & Auth -->
+                                <StackPanel Grid.Row="1" Spacing="2">
+                                    <TextBlock Text="{Binding Endpoint}" FontFamily="Cascadia Mono, Consolas" FontSize="12" Opacity="0.8" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Text="{Binding AuthSummary}" FontSize="11" Opacity="0.65" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+
+                                <!-- Bottom Row: Actions -->
+                                <Grid Grid.Row="2" ColumnSpacing="6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <Button Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Stretch" Padding="8,5" Tag="{Binding Id}" Click="ConnectHost_Click" ToolTipService.ToolTip="Open SSH Terminal">
+                                        <StackPanel Orientation="Horizontal" Spacing="5" HorizontalAlignment="Center">
+                                            <FontIcon Glyph="&#xE756;" FontSize="12" />
+                                            <TextBlock Text="Terminal" FontSize="12" />
+                                        </StackPanel>
+                                    </Button>
+                                    <Button Grid.Column="1" Padding="8,5" Tag="{Binding Id}" Click="OpenScpHost_Click" ToolTipService.ToolTip="Open SCP File Transfer">
+                                        <FontIcon Glyph="&#xE8F1;" FontSize="12" />
+                                    </Button>
+                                    <Button Grid.Column="2" Padding="8,5" Tag="{Binding Id}" Click="EditHost_Click" ToolTipService.ToolTip="Edit Host">
+                                        <FontIcon Glyph="&#xE70F;" FontSize="12" />
+                                    </Button>
+                                    <Button Grid.Column="3" Padding="8,5" Tag="{Binding Id}" Click="DeleteHost_Click" ToolTipService.ToolTip="Delete Host">
+                                        <FontIcon Glyph="&#xE74D;" FontSize="12" />
+                                    </Button>
+                                </Grid>
+                            </Grid>
+                        </Border>
+                    </DataTemplate>
+                </GridView.ItemTemplate>
+            </GridView>
+
+            <!-- Empty State -->
+            <StackPanel
+                x:Name="EmptyStatePanel"
+                VerticalAlignment="Center"
+                HorizontalAlignment="Center"
+                Spacing="10"
+                Visibility="Collapsed">
+                <FontIcon Glyph="&#xE977;" FontSize="40" Opacity="0.4" />
+                <TextBlock Text="No saved SSH hosts yet" FontSize="18" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                <TextBlock Text="Use Quick Connect above or save a host profile with stored keys, passwords, terminal type, and optional tunnels." Opacity="0.7" TextAlignment="Center" MaxWidth="420" TextWrapping="WrapWholeWords" />
+                <Button Content="Add Your First Host" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Center" Click="AddHost_Click" />
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Page>
+

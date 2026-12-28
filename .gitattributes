@@ -1,0 +1,19 @@
+* text=auto
+
+*.cs text
+*.xaml text
+*.csproj text
+*.slnx text
+*.xml text
+*.appxmanifest text
+*.manifest text
+*.json text
+*.md text
+*.html text eol=lf
+*.css text eol=lf
+*.js text eol=lf
+
+*.ico binary
+*.png binary
+*.jpg binary
+*.jpeg binary

@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FrostSSH Terminal</title>
+  <link rel="stylesheet" href="xterm.css" />
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #0d1117;
+      user-select: none;
+    }
+    #terminal-wrapper {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+      padding: 8px 10px 18px 10px;
+      box-sizing: border-box;
+      background-color: #0d1117;
+    }
+    #terminal-container {
+      flex: 1 1 auto;
+      min-height: 0;
+      width: 100%;
+      padding: 0;
+      margin: 0;
+      overflow: hidden;
+    }
+    .xterm {
+      height: 100%;
+      padding-bottom: 4px;
+      box-sizing: border-box;
+    }
+    .xterm-viewport::-webkit-scrollbar {
+      width: 8px;
+    }
+    .xterm-viewport::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    .xterm-viewport::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, 0.2);
+      border-radius: 4px;
+    }
+  </style>
+</head>
+<body>
+  <div id="terminal-wrapper">
+    <div id="terminal-container"></div>
+  </div>
+  <script src="xterm.js"></script>
+  <script src="addon-fit.js"></script>
+  <script src="addon-web-links.js"></script>
+  <script>
+    (function () {
+      const THEMES = {
+        "Frost Dark": {
+          background: "#0d1117",
+          foreground: "#e6edf3",
+          cursor: "#58a6ff",
+          cursorAccent: "#0d1117",
+          selectionBackground: "rgba(88, 166, 255, 0.35)",
+          black: "#484f58", red: "#ff7b72", green: "#3fb950", yellow: "#d29922",
+          blue: "#58a6ff", magenta: "#bc8cff", cyan: "#39c5cf", white: "#b1bac4",
+          brightBlack: "#6e7681", brightRed: "#ffa198", brightGreen: "#56d364", brightYellow: "#e3b341",
+          brightBlue: "#79c0ff", brightMagenta: "#d2a8ff", brightCyan: "#56d4dd", brightWhite: "#f0f6fc"
+        },
+        "One Dark": {
+          background: "#1e2127",
+          foreground: "#abb2bf",
+          cursor: "#528bff",
+          selectionBackground: "rgba(82, 139, 255, 0.3)",
+          black: "#282c34", red: "#e06c75", green: "#98c379", yellow: "#e5c07b",
+          blue: "#61afef", magenta: "#c678dd", cyan: "#56b6c2", white: "#dcdfe4",
+          brightBlack: "#5c6370", brightRed: "#e06c75", brightGreen: "#98c379", brightYellow: "#e5c07b",
+          brightBlue: "#61afef", brightMagenta: "#c678dd", brightCyan: "#56b6c2", brightWhite: "#ffffff"
+        },
+        "Dracula": {
+          background: "#282a36",
+          foreground: "#f8f8f2",
+          cursor: "#f8f8f2",
+          selectionBackground: "rgba(68, 71, 90, 0.75)",
+          black: "#21222c", red: "#ff5555", green: "#50fa7b", yellow: "#f1fa8c",
+          blue: "#bd93f9", magenta: "#ff79c6", cyan: "#8be9fd", white: "#f8f8f2",
+          brightBlack: "#6272a4", brightRed: "#ff6e6e", brightGreen: "#69ff94", brightYellow: "#ffffa5",
+          brightBlue: "#d6acff", brightMagenta: "#ff92df", brightCyan: "#a4ffff", brightWhite: "#ffffff"
+        },
+        "Solarized Dark": {
+          background: "#002b36",
+          foreground: "#839496",
+          cursor: "#93a1a1",
+          selectionBackground: "rgba(7, 54, 66, 0.85)",
+          black: "#073642", red: "#dc322f", green: "#859900", yellow: "#b58900",
+          blue: "#268bd2", magenta: "#d33682", cyan: "#2aa198", white: "#eee8d5",
+          brightBlack: "#002b36", brightRed: "#cb4b16", brightGreen: "#586e75", brightYellow: "#657b83",
+          brightBlue: "#839496", brightMagenta: "#6c71c4", brightCyan: "#93a1a1", brightWhite: "#fdf6e3"
+        },
+        "Catppuccin Mocha": {
+          background: "#1e1e2e",
+          foreground: "#cdd6f4",
+          cursor: "#f5e0dc",
+          selectionBackground: "rgba(88, 91, 112, 0.5)",
+          black: "#45475a", red: "#f38ba8", green: "#a6e3a1", yellow: "#f9e2af",
+          blue: "#89b4fa", magenta: "#f5c2e7", cyan: "#94e2d5", white: "#bac2de",
+          brightBlack: "#585b70", brightRed: "#f38ba8", brightGreen: "#a6e3a1", brightYellow: "#f9e2af",
+          brightBlue: "#89b4fa", brightMagenta: "#f5c2e7", brightCyan: "#94e2d5", brightWhite: "#a6adc8"
+        },
+        "Frost Light": {
+          background: "#f8fafc",
+          foreground: "#1e293b",
+          cursor: "#0284c7",
+          selectionBackground: "rgba(2, 132, 199, 0.25)",
+          black: "#1e293b", red: "#dc2626", green: "#16a34a", yellow: "#ca8a04",
+          blue: "#2563eb", magenta: "#9333ea", cyan: "#0891b2", white: "#64748b",
+          brightBlack: "#475569", brightRed: "#ef4444", brightGreen: "#22c55e", brightYellow: "#eab308",
+          brightBlue: "#3b82f6", brightMagenta: "#a855f7", brightCyan: "#06b6d4", brightWhite: "#0f172a"
+        }
+      };
+
+      const container = document.getElementById("terminal-container");
+      const term = new window.Terminal({
+        cursorBlink: true,
+        cursorStyle: "block",
+        fontFamily: "'Cascadia Mono', 'Consolas', monospace",
+        fontSize: 14,
+        scrollback: 5000,
+        allowProposedApi: false,
+        theme: THEMES["Frost Dark"]
+      });
+
+      const fitAddon = new window.FitAddon.FitAddon();
+      term.loadAddon(fitAddon);
+
+      if (window.WebLinksAddon && window.WebLinksAddon.WebLinksAddon) {
+        term.loadAddon(new window.WebLinksAddon.WebLinksAddon());
+      }
+
+      term.open(container);
+      fitAddon.fit();
+
+      function postToHost(payload) {
+        if (window.chrome && window.chrome.webview) {
+          window.chrome.webview.postMessage(payload);
+        }
+      }
+
+      term.onData(function (data) {
+        postToHost({ type: "input", data: data });
+      });
+
+      term.onResize(function (size) {
+        postToHost({ type: "resize", cols: size.cols, rows: size.rows });
+      });
+
+      // Keyboard shortcuts: Ctrl+Shift+C copy, Ctrl+Shift+V paste, Ctrl+/-/0 font zoom
+      term.attachCustomKeyEventHandler(function (ev) {
+        if (ev.type !== "keydown") return true;
+
+        if (ev.ctrlKey && ev.shiftKey && ev.code === "KeyC") {
+          const sel = term.getSelection();
+          if (sel) {
+            postToHost({ type: "copy", text: sel });
+          }
+          return false;
+        }
+        if (ev.ctrlKey && ev.shiftKey && ev.code === "KeyV") {
+          postToHost({ type: "requestPaste" });
+          return false;
+        }
+        if (ev.ctrlKey && (ev.key === "=" || ev.key === "+")) {
+          adjustFontSize(1);
+          return false;
+        }
+        if (ev.ctrlKey && ev.key === "-") {
+          adjustFontSize(-1);
+          return false;
+        }
+        return true;
+      });
+
+      // Focus xterm whenever the user clicks anywhere in the terminal container
+      container.addEventListener("mousedown", function () {
+        term.focus();
+      });
+
+      window.addEventListener("focus", function () {
+        try {
+          fitAddon.fit();
+          term.focus();
+        } catch (e) { }
+      });
+
+      // Right-click copies selection if present, otherwise requests paste
+      container.addEventListener("contextmenu", function (ev) {
+        ev.preventDefault();
+        const sel = term.getSelection();
+        if (sel) {
+          postToHost({ type: "copy", text: sel });
+          term.clearSelection();
+        } else {
+          postToHost({ type: "requestPaste" });
+        }
+      });
+
+      function adjustFontSize(delta) {
+        const next = Math.max(9, Math.min(28, (term.options.fontSize || 14) + delta));
+        term.options.fontSize = next;
+        fitAddon.fit();
+      }
+
+      function applyConfig(cfg) {
+        const themeObj = THEMES[cfg.theme] || THEMES["Frost Dark"];
+        term.options.theme = themeObj;
+        document.documentElement.style.backgroundColor = themeObj.background;
+        document.body.style.backgroundColor = themeObj.background;
+        const wrapper = document.getElementById("terminal-wrapper");
+        if (wrapper) wrapper.style.backgroundColor = themeObj.background;
+
+        if (cfg.fontFamily) {
+          term.options.fontFamily = "'" + cfg.fontFamily + "', 'Cascadia Mono', 'Consolas', monospace";
+        }
+        if (cfg.fontSize) {
+          term.options.fontSize = cfg.fontSize;
+        }
+        if (cfg.cursorStyle) {
+          term.options.cursorStyle = cfg.cursorStyle.toLowerCase();
+        }
+        if (typeof cfg.cursorBlink === "boolean") {
+          term.options.cursorBlink = cfg.cursorBlink;
+        }
+        if (cfg.scrollback) {
+          term.options.scrollback = cfg.scrollback;
+        }
+        fitAddon.fit();
+      }
+
+      const resizeObserver = new ResizeObserver(function () {
+        try {
+          fitAddon.fit();
+        } catch (e) { }
+      });
+      resizeObserver.observe(container);
+
+      if (window.chrome && window.chrome.webview) {
+        window.chrome.webview.addEventListener("message", function (event) {
+          const msg = event.data;
+          if (!msg || !msg.type) return;
+
+          switch (msg.type) {
+            case "write":
+              if (msg.data) term.write(msg.data);
+              break;
+            case "config":
+              applyConfig(msg);
+              break;
+            case "clear":
+              term.clear();
+              break;
+            case "focus":
+              term.focus();
+              break;
+            case "fit":
+              fitAddon.fit();
+              break;
+            case "zoom":
+              adjustFontSize(msg.delta || 0);
+              break;
+            case "copySelection":
+              const sel = term.getSelection();
+              if (sel) postToHost({ type: "copy", text: sel });
+              break;
+          }
+        });
+      }
+
+      // Notify C# host that xterm.js is initialized with exact dimensions
+      setTimeout(function () {
+        fitAddon.fit();
+        term.focus();
+        postToHost({ type: "ready", cols: term.cols, rows: term.rows });
+      }, 30);
+    })();
+  </script>
+</body>
+</html>
+

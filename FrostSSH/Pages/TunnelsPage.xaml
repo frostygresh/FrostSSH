@@ -1,0 +1,139 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<Page
+    x:Class="FrostSSH.Pages.TunnelsPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <Grid Padding="24,16,24,20" RowSpacing="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="170" />
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <Grid Grid.Row="0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Spacing="2">
+                <TextBlock Style="{StaticResource TitleTextBlockStyle}" Text="SSH Tunnels" />
+                <TextBlock Text="Optional port forwarding: Local (-L), Remote (-R), and Dynamic SOCKS5 (-D) tunnels." Opacity="0.7" />
+            </StackPanel>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Button x:Name="StopAllButton" Click="StopAll_Click" Content="Stop All" />
+                <Button Style="{StaticResource AccentButtonStyle}" Click="AddTunnel_Click">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon Glyph="&#xE710;" FontSize="14" />
+                        <TextBlock Text="New Tunnel" />
+                    </StackPanel>
+                </Button>
+            </StackPanel>
+        </Grid>
+
+        <!-- Tunnels List -->
+        <Grid Grid.Row="1">
+            <ListView x:Name="TunnelsListView" SelectionMode="None">
+                <ListView.ItemContainerStyle>
+                    <Style TargetType="ListViewItem">
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        <Setter Property="Padding" Value="0,4" />
+                    </Style>
+                </ListView.ItemContainerStyle>
+                <ListView.ItemTemplate>
+                    <DataTemplate>
+                        <Border
+                            Padding="16,12"
+                            CornerRadius="8"
+                            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                            BorderThickness="1">
+                            <Grid ColumnSpacing="14">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <Ellipse Width="12" Height="12" Fill="{Binding StatusBrush}" VerticalAlignment="Center" />
+
+                                <StackPanel Grid.Column="1" Spacing="4">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="15" />
+                                        <Border Padding="6,2" CornerRadius="4" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                                            <TextBlock Text="{Binding TypeLabel}" FontSize="11" FontWeight="SemiBold" />
+                                        </Border>
+                                        <Border Padding="6,2" CornerRadius="4" Visibility="{Binding AutoStartVisibility}" Background="{ThemeResource SystemFillColorAttentionBackgroundBrush}">
+                                            <TextBlock Text="Auto-start with host" FontSize="11" />
+                                        </Border>
+                                        <TextBlock Text="{Binding StatusText}" FontSize="12" Opacity="0.8" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <StackPanel Orientation="Horizontal" Spacing="12">
+                                        <TextBlock Text="{Binding RouteSummary}" FontFamily="Cascadia Mono, Consolas" FontSize="12" Opacity="0.85" />
+                                        <TextBlock Text="{Binding HostDisplay}" FontSize="12" Opacity="0.65" />
+                                    </StackPanel>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <Button Tag="{Binding Id}" Click="ToggleTunnel_Click" Content="{Binding ActionLabel}" MinWidth="76" />
+                                    <Button Tag="{Binding Id}" Click="CopyEndpoint_Click" ToolTipService.ToolTip="Copy local bind endpoint">
+                                        <FontIcon Glyph="&#xE8C8;" FontSize="13" />
+                                    </Button>
+                                    <Button Tag="{Binding Id}" Click="EditTunnel_Click" ToolTipService.ToolTip="Edit Tunnel">
+                                        <FontIcon Glyph="&#xE70F;" FontSize="13" />
+                                    </Button>
+                                    <Button Tag="{Binding Id}" Click="DeleteTunnel_Click" ToolTipService.ToolTip="Delete Tunnel">
+                                        <FontIcon Glyph="&#xE74D;" FontSize="13" />
+                                    </Button>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+                    </DataTemplate>
+                </ListView.ItemTemplate>
+            </ListView>
+
+            <StackPanel x:Name="EmptyStatePanel" VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="10" Visibility="Collapsed">
+                <FontIcon Glyph="&#xE968;" FontSize="40" Opacity="0.35" />
+                <TextBlock Text="No SSH tunnels configured" FontSize="18" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                <TextBlock
+                    Text="Tunnels are optional. Create a Local (-L), Remote (-R), or Dynamic SOCKS5 (-D) tunnel to securely forward ports through any saved SSH host."
+                    Opacity="0.7"
+                    TextAlignment="Center"
+                    MaxWidth="440"
+                    TextWrapping="WrapWholeWords" />
+                <Button Content="Create Tunnel" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Center" Click="AddTunnel_Click" />
+            </StackPanel>
+        </Grid>
+
+        <!-- Tunnel Activity Log -->
+        <Border
+            Grid.Row="2"
+            Padding="12"
+            CornerRadius="8"
+            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+            BorderThickness="1">
+            <Grid RowSpacing="6">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <Grid>
+                    <TextBlock Text="Tunnel Activity Log" FontWeight="SemiBold" FontSize="13" />
+                    <Button HorizontalAlignment="Right" Content="Clear" Padding="8,2" FontSize="11" Click="ClearLog_Click" />
+                </Grid>
+                <TextBox
+                    x:Name="TunnelLogBox"
+                    Grid.Row="1"
+                    IsReadOnly="True"
+                    AcceptsReturn="True"
+                    TextWrapping="NoWrap"
+                    FontFamily="Cascadia Mono, Consolas"
+                    FontSize="12"
+                    ScrollViewer.VerticalScrollBarVisibility="Auto" />
+            </Grid>
+        </Border>
+    </Grid>
+</Page>
+
