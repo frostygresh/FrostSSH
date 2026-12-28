@@ -36,13 +36,15 @@ _pkginfo.txt
 *.cer
 *.pfx
 
-# NuGet
+# NuGet / local build tool caches
 *.nupkg
 *.snupkg
 packages/
 project.lock.json
 project.fragment.lock.json
 artifacts/
+.wix/
+Installer/License.rtf
 
 # Local secrets / runtime data
 vault.json

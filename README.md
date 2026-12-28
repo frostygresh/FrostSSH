@@ -93,6 +93,12 @@ dotnet run --project FrostSSH/FrostSSH.csproj -p:Platform=x64
 dotnet test FrostSSH.Tests/FrostSSH.Tests.csproj
 ```
 
+### Build Windows Installers (x86_64 & ARM64)
+```powershell
+dotnet tool restore
+.\Installer\build-installers.ps1 -Version 1.0.0
+```
+
 ---
 
 ## License

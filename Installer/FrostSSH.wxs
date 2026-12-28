@@ -1,0 +1,63 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package Name="FrostSSH"
+           Manufacturer="Brian Frost"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="A8F4D2E1-6C9B-4B73-9E12-3D5A8C7F41B0"
+           Scope="perMachine">
+
+    <SummaryInformation Description="FrostSSH — WinUI 3 SSH Client, Encrypted Vault, SCP GUI &amp; Tunnel Manager ($(var.ArchLabel))"
+                        Manufacturer="Brian Frost" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of FrostSSH is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Application icon shown in Windows Installed Apps and shortcuts -->
+    <Icon Id="FrostSshIcon" SourceFile="FrostSSH\Assets\AppIcon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="FrostSshIcon" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/frostygresh/FrostSSH" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/frostygresh/FrostSSH" />
+
+    <!-- Graphical Setup Wizard with GPL-3.0 license agreement and install folder selector -->
+    <WixVariable Id="WixUILicenseRtf" Value="Installer\License.rtf" />
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="FrostSSH" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="FrostSSH" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <!-- Primary executable component with Start Menu and Desktop shortcuts -->
+    <Component Id="MainExecutable" Directory="INSTALLFOLDER" Guid="7C3B18E4-4E55-4A29-9F60-2E14D9B6C201">
+      <File Id="FrostSshExe" Source="$(var.PublishDir)\FrostSSH.exe" KeyPath="yes" />
+      <Shortcut Id="StartMenuShortcut"
+                Directory="ApplicationProgramsFolder"
+                Name="FrostSSH"
+                Description="FrostSSH — Modern WinUI 3 SSH Client"
+                Target="[INSTALLFOLDER]FrostSSH.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="FrostSshIcon" />
+      <Shortcut Id="DesktopShortcut"
+                Directory="DesktopFolder"
+                Name="FrostSSH"
+                Description="FrostSSH — Modern WinUI 3 SSH Client"
+                Target="[INSTALLFOLDER]FrostSSH.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="FrostSshIcon" />
+      <RemoveFolder Id="CleanUpStartMenuFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+    </Component>
+
+    <Feature Id="ProductFeature" Title="FrostSSH" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <Files Directory="INSTALLFOLDER" Include="$(var.PublishDir)\**">
+        <Exclude Files="$(var.PublishDir)\FrostSSH.exe" />
+      </Files>
+    </Feature>
+  </Package>
+</Wix>
