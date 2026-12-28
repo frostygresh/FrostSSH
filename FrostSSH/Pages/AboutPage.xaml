@@ -13,8 +13,9 @@
                     Source="ms-appx:///Assets/Square150x150Logo.scale-200.png"
                     Stretch="Uniform" />
                 <StackPanel VerticalAlignment="Center" Spacing="2">
-                    <TextBlock Style="{StaticResource TitleTextBlockStyle}" Text="FrostSSH" />
+                    <TextBlock Style="{StaticResource TitleTextBlockStyle}" Text="FrostSSH v1.0.0" />
                     <TextBlock Text="Modern WinUI 3 SSH Client, Encrypted Vault, SCP GUI &amp; Tunnel Manager" Opacity="0.75" />
+                    <TextBlock Text="Licensed under the GNU General Public License v3.0 (GPL-3.0)" FontSize="12" Opacity="0.65" />
                 </StackPanel>
             </StackPanel>
 

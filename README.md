@@ -93,3 +93,10 @@ dotnet run --project FrostSSH/FrostSSH.csproj -p:Platform=x64
 dotnet test FrostSSH.Tests/FrostSSH.Tests.csproj
 ```
 
+---
+
+## License
+
+FrostSSH is free software licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [LICENSE](LICENSE) for the full license text.
+
+
