@@ -5,6 +5,10 @@ using Xunit;
 
 namespace FrostSSH.Tests;
 
+/// <summary>
+/// Unit tests covering POSIX <c>ls -la</c> fallback parsing, remote/local SCP path resolution,
+/// SSH.NET forwarded-port construction, and common <c>TERM</c> catalog completeness.
+/// </summary>
 public sealed class ScpAndTunnelTests
 {
     [Fact]

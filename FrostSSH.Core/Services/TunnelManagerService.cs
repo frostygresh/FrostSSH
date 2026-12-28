@@ -5,6 +5,7 @@ using Renci.SshNet;
 
 namespace FrostSSH.Core.Services;
 
+/// <summary>Runtime lifecycle state of a managed SSH tunnel.</summary>
 public enum TunnelRunState
 {
     Stopped,
@@ -13,6 +14,7 @@ public enum TunnelRunState
     Error
 }
 
+/// <summary>Point-in-time status snapshot broadcast when a tunnel changes state.</summary>
 public sealed record TunnelStatusSnapshot(
     Guid TunnelId,
     TunnelRunState State,
@@ -56,6 +58,7 @@ public sealed class TunnelManagerService : IAsyncDisposable
 
     public int ActiveCount => _active.Count;
 
+    /// <summary>Starts a standalone SSH connection and activates the specified port-forwarding tunnel.</summary>
     public async Task StartTunnelAsync(
         TunnelProfile profile,
         RuntimeCredentials? runtimeCreds = null,
@@ -129,6 +132,7 @@ public sealed class TunnelManagerService : IAsyncDisposable
         }
     }
 
+    /// <summary>Stops an active tunnel and disposes its dedicated SSH client.</summary>
     public Task StopTunnelAsync(Guid tunnelId)
     {
         if (_active.TryRemove(tunnelId, out ActiveTunnelHandle? handle))
@@ -168,6 +172,7 @@ public sealed class TunnelManagerService : IAsyncDisposable
         return Task.CompletedTask;
     }
 
+    /// <summary>Stops all currently running standalone tunnels.</summary>
     public async Task StopAllAsync()
     {
         foreach (Guid id in _active.Keys.ToList())
@@ -176,6 +181,10 @@ public sealed class TunnelManagerService : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Instantiates the SSH.NET <see cref="ForwardedPort"/> (<c>Local</c>, <c>Remote</c>, or <c>Dynamic</c>)
+    /// corresponding to <paramref name="profile"/>.
+    /// </summary>
     public static ForwardedPort BuildForwardedPort(TunnelProfile profile)
     {
         string localBind = string.IsNullOrWhiteSpace(profile.LocalBindAddress)
@@ -204,6 +213,8 @@ public sealed class TunnelManagerService : IAsyncDisposable
         };
     }
 
+    // ForwardedPortRemote(string, ...) performs DNS resolution that rejects wildcard "0.0.0.0",
+    // so parse literal IP addresses and use the IPAddress overload instead.
     private static ForwardedPortRemote BuildRemotePort(
         string remoteBindHost,
         uint remoteBindPort,

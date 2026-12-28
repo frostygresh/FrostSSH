@@ -3,6 +3,9 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace FrostSSH.Pages;
 
+/// <summary>
+/// Displays FrostSSH capability overview and active DPAPI vault storage location.
+/// </summary>
 public sealed partial class AboutPage : Page
 {
     public AboutPage()

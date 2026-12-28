@@ -9,10 +9,16 @@ using Windows.UI;
 
 namespace FrostSSH.Services;
 
+/// <summary>
+/// Centralized WinUI 3 <see cref="ContentDialog"/>, clipboard, and formatting helpers.
+/// Serializes modal dialogs to avoid WinUI's single-active-dialog restriction and resolves a fallback <see cref="XamlRoot"/>.
+/// </summary>
 public static class DialogHelper
 {
+    // WinUI 3 throws COMException if two ContentDialogs attempt to open concurrently.
     private static readonly SemaphoreSlim DialogLock = new(1, 1);
 
+    /// <summary>Returns <paramref name="candidate"/> if non-null, otherwise falls back to the main window's root <see cref="XamlRoot"/>.</summary>
     public static XamlRoot? ResolveXamlRoot(XamlRoot? candidate) =>
         candidate ?? AppServices.Instance.MainWindow?.Content?.XamlRoot;
 
@@ -28,6 +34,7 @@ public static class DialogHelper
             DialogLock.Release();
         }
     }
+    /// <summary>Copies plain text to the Windows clipboard.</summary>
     public static void CopyToClipboard(string text)
     {
         var dp = new DataPackage();
@@ -35,6 +42,7 @@ public static class DialogHelper
         Clipboard.SetContent(dp);
     }
 
+    /// <summary>Reads plain text from the Windows clipboard, or returns <see langword="null"/> if none is present.</summary>
     public static async Task<string?> GetClipboardTextAsync()
     {
         DataPackageView view = Clipboard.GetContent();
@@ -46,6 +54,7 @@ public static class DialogHelper
         return null;
     }
 
+    /// <summary>Displays a modal informational message dialog.</summary>
     public static async Task ShowMessageAsync(XamlRoot? xamlRoot, string title, string message)
     {
         XamlRoot? resolved = ResolveXamlRoot(xamlRoot);
@@ -70,6 +79,7 @@ public static class DialogHelper
         await ShowSafeAsync(dialog);
     }
 
+    /// <summary>Displays a modal confirmation dialog and returns <see langword="true"/> if the user selects the primary button.</summary>
     public static async Task<bool> ConfirmAsync(
         XamlRoot? xamlRoot,
         string title,
@@ -99,6 +109,7 @@ public static class DialogHelper
         return await ShowSafeAsync(dialog) == ContentDialogResult.Primary;
     }
 
+    /// <summary>Prompts the user for an interactive SSH password and/or private-key passphrase.</summary>
     public static async Task<RuntimeCredentials?> PromptRuntimeCredentialsAsync(
         XamlRoot? xamlRoot,
         HostProfile host,
@@ -272,6 +283,7 @@ public static class DialogHelper
         };
     }
 
+    /// <summary>Formats a byte count into a compact human-readable size string (e.g. <c>1.45 MB</c>).</summary>
     public static string FormatFileSize(long bytes)
     {
         if (bytes < 0) return "—";

@@ -13,6 +13,9 @@ using Renci.SshNet;
 
 namespace FrostSSH.Core.Services;
 
+/// <summary>
+/// Result of generating a new OpenSSH key pair.
+/// </summary>
 public sealed record GeneratedSshKeyPair(
     string AlgorithmDisplay,
     string PublicKeyOpenSsh,
@@ -21,6 +24,9 @@ public sealed record GeneratedSshKeyPair(
     string Comment,
     bool HasPassphrase);
 
+/// <summary>
+/// Metadata extracted by validating an imported OpenSSH/PEM private key.
+/// </summary>
 public sealed record ImportedSshKeyInfo(
     string AlgorithmDisplay,
     string PublicKeyOpenSsh,
@@ -33,8 +39,12 @@ public sealed record ImportedSshKeyInfo(
 /// </summary>
 public sealed class SshKeyGeneratorService
 {
+    // Null-terminated magic header defined by the OpenSSH private key v1 specification (PROTOCOL.key).
     private static readonly byte[] OpenSshMagic = "openssh-key-v1\0"u8.ToArray();
 
+    /// <summary>
+    /// Generates a new OpenSSH key pair using <paramref name="algorithm"/>, optionally encrypted with <paramref name="passphrase"/>.
+    /// </summary>
     public GeneratedSshKeyPair Generate(SshKeyAlgorithm algorithm, string comment = "", string? passphrase = null)
     {
         comment = comment?.Trim() ?? string.Empty;
@@ -53,6 +63,9 @@ public sealed class SshKeyGeneratorService
         };
     }
 
+    /// <summary>
+    /// Parses an existing OpenSSH or PEM private key via SSH.NET to validate it and derive its public key and SHA-256 fingerprint.
+    /// </summary>
     public ImportedSshKeyInfo InspectAndValidatePrivateKey(string privateKeyText, string? passphrase = null)
     {
         if (string.IsNullOrWhiteSpace(privateKeyText))
@@ -93,6 +106,9 @@ public sealed class SshKeyGeneratorService
             !string.IsNullOrEmpty(passphrase));
     }
 
+    /// <summary>
+    /// Computes the standard OpenSSH unpadded Base64 SHA-256 fingerprint (<c>SHA256:...</c>) of a wire-encoded public key blob.
+    /// </summary>
     public static string ComputeSha256Fingerprint(byte[] publicKeyBlob)
     {
         byte[] hash = SHA256.HashData(publicKeyBlob);

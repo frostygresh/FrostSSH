@@ -15,8 +15,13 @@ using Windows.UI;
 
 namespace FrostSSH.Pages;
 
+/// <summary>
+/// Dual-pane local/remote SCP &amp; SFTP file transfer page supporting drag-and-drop transfers,
+/// recursive folder transfers, right-click context menus, and configurable default local folder.
+/// </summary>
 public sealed partial class ScpPage : Page
 {
+    /// <summary>Display row representing a local file or directory.</summary>
     public sealed class LocalFileItem
     {
         public required string Name { get; init; }
@@ -26,6 +31,7 @@ public sealed partial class ScpPage : Page
         public required string SizeDisplay { get; init; }
     }
 
+    /// <summary>Display row wrapping a <see cref="RemoteFileEntry"/> for the remote pane.</summary>
     public sealed class RemoteFileItem
     {
         public required RemoteFileEntry Entry { get; init; }
@@ -93,6 +99,10 @@ public sealed partial class ScpPage : Page
         }
     }
 
+    /// <summary>
+    /// Connects the SCP pane to <paramref name="host"/>, deferring until <see cref="FrameworkElement.Loaded"/>
+    /// if the page is not yet in the visual tree so <see cref="UIElement.XamlRoot"/> is guaranteed non-null for dialogs.
+    /// </summary>
     public async void ConnectToHost(HostProfile host, RuntimeCredentials? runtimeCreds = null)
     {
         if (!IsLoaded || XamlRoot is null)
@@ -1100,6 +1110,7 @@ public sealed partial class ScpPage : Page
         return await dialog.ShowAsync() == ContentDialogResult.Primary ? tb.Text : null;
     }
 
+    /// <summary>Disposes active SCP/SFTP/SSH connections during window shutdown.</summary>
     public async Task CleanupAsync()
     {
         await _scpService.DisposeAsync();

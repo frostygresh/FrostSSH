@@ -3,9 +3,15 @@ using System.Text;
 
 namespace FrostSSH.Core.Security;
 
+/// <summary>
+/// Abstraction for protecting and unprotecting sensitive strings (passwords, private keys, passphrases).
+/// </summary>
 public interface IDataProtector
 {
+    /// <summary>Encrypts <paramref name="plaintext"/> and returns a Base64-encoded ciphertext payload.</summary>
     string Protect(string plaintext);
+
+    /// <summary>Decrypts a Base64-encoded payload previously produced by <see cref="Protect"/>.</summary>
     string Unprotect(string protectedBase64);
 }
 
@@ -14,9 +20,12 @@ public interface IDataProtector
 /// </summary>
 public sealed class WindowsDpapiProtector : IDataProtector
 {
+    // Application-specific entropy prevents other apps running under the same Windows user
+    // from casually decrypting FrostSSH blobs without knowing this salt.
     private static readonly byte[] AdditionalEntropy =
         "FrostSSH.Vault.DPAPI.v1::7f4c9a1e-8d23-4b6f-9c12-e304a1b5c8d9"u8.ToArray();
 
+    /// <inheritdoc />
     public string Protect(string plaintext)
     {
         if (string.IsNullOrEmpty(plaintext))
@@ -32,10 +41,12 @@ public sealed class WindowsDpapiProtector : IDataProtector
         }
         finally
         {
+            // Wipe plaintext UTF-8 bytes from memory as soon as encryption completes.
             CryptographicOperations.ZeroMemory(plainBytes);
         }
     }
 
+    /// <inheritdoc />
     public string Unprotect(string protectedBase64)
     {
         if (string.IsNullOrEmpty(protectedBase64))
@@ -55,4 +66,3 @@ public sealed class WindowsDpapiProtector : IDataProtector
         }
     }
 }
-

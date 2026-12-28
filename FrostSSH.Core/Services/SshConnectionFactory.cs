@@ -6,6 +6,9 @@ using Renci.SshNet.Common;
 
 namespace FrostSSH.Core.Services;
 
+/// <summary>
+/// Host key metadata presented to the user during Trust-On-First-Use (TOFU) verification or key-change warnings.
+/// </summary>
 public sealed record HostKeyPromptInfo(
     string Hostname,
     int Port,
@@ -14,12 +17,22 @@ public sealed record HostKeyPromptInfo(
     bool IsKeyChanged,
     string? PreviousFingerprintSha256);
 
+/// <summary>
+/// Ephemeral credentials supplied interactively at connect time (held only in memory, never written to disk).
+/// </summary>
 public sealed record RuntimeCredentials(
     string? Password = null,
     string? KeyPassphrase = null);
 
+/// <summary>
+/// Async callback invoked when a remote server presents an unknown or changed SSH host key.
+/// </summary>
 public delegate Task<bool> HostKeyApprovalCallback(HostKeyPromptInfo info);
 
+/// <summary>
+/// Constructs SSH.NET <see cref="ConnectionInfo"/> instances from saved <see cref="HostProfile"/> definitions,
+/// decrypting vault secrets in memory and attaching TOFU host-key verification handlers.
+/// </summary>
 public sealed class SshConnectionFactory
 {
     private readonly VaultService _vault;
@@ -29,6 +42,10 @@ public sealed class SshConnectionFactory
         _vault = vault;
     }
 
+    /// <summary>
+    /// Builds an SSH.NET <see cref="ConnectionInfo"/> using either the host's linked vault key/password
+    /// or interactively supplied <paramref name="runtimeCreds"/>.
+    /// </summary>
     public ConnectionInfo CreateConnectionInfo(HostProfile host, RuntimeCredentials? runtimeCreds = null)
     {
         if (string.IsNullOrWhiteSpace(host.Hostname))
@@ -67,6 +84,8 @@ public sealed class SshConnectionFactory
 
             if (password is not null)
             {
+                // Register both Password and Keyboard-Interactive methods because many modern
+                // Linux/BSD/macOS OpenSSH servers disable plain password auth in favor of PAM kbd-interactive.
                 authMethods.Add(new PasswordAuthenticationMethod(username, password));
 
                 var kbdInteractive = new KeyboardInteractiveAuthenticationMethod(username);
@@ -95,6 +114,10 @@ public sealed class SshConnectionFactory
         return info;
     }
 
+    /// <summary>
+    /// Subscribes to <see cref="BaseClient.HostKeyReceived"/> to validate the server's SHA-256 fingerprint
+    /// against <see cref="VaultService"/> known hosts and prompt via <paramref name="approvalCallback"/> when needed.
+    /// </summary>
     public void AttachHostKeyVerification(
         BaseClient client,
         HostProfile host,
@@ -144,6 +167,7 @@ public sealed class SshConnectionFactory
         };
     }
 
+    /// <summary>Returns <see langword="true"/> when the UI must prompt the user for an SSH password before connecting.</summary>
     public bool NeedsRuntimePassword(HostProfile host)
     {
         if (host.AuthMethod == AuthMethodType.Interactive)
@@ -159,6 +183,7 @@ public sealed class SshConnectionFactory
         return false;
     }
 
+    /// <summary>Returns <see langword="true"/> when the host uses an encrypted SSH key whose passphrase is not saved in the vault.</summary>
     public bool NeedsRuntimeKeyPassphrase(HostProfile host)
     {
         if (host.AuthMethod != AuthMethodType.PrivateKey || !host.SshKeyId.HasValue)

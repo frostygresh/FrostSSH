@@ -5,6 +5,10 @@ using Xunit;
 
 namespace FrostSSH.Tests;
 
+/// <summary>
+/// Unit tests verifying real Windows DPAPI encryption, zero-plaintext persistence on disk,
+/// reload integrity, and cascade deletion across hosts, tunnels, and known hosts.
+/// </summary>
 public sealed class VaultServiceTests : IDisposable
 {
     private readonly string _tempDir;

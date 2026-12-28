@@ -5,6 +5,10 @@ using FrostSSH.Core.Security;
 
 namespace FrostSSH.Core.Services;
 
+/// <summary>
+/// Thread-safe persistence layer for FrostSSH hosts, DPAPI-encrypted passwords and SSH keys,
+/// tunnel profiles, TOFU known hosts, and application settings.
+/// </summary>
 public sealed class VaultService
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -18,10 +22,15 @@ public sealed class VaultService
     private VaultData _data = new();
     private bool _loaded;
 
+    /// <summary>Absolute path to the JSON vault file on disk.</summary>
     public string VaultFilePath { get; }
 
+    /// <summary>Raised whenever vault data or settings are modified and saved.</summary>
     public event EventHandler? VaultChanged;
 
+    /// <summary>
+    /// Creates a new vault service backed by <paramref name="vaultFilePath"/> (defaults to <c>%LocalAppData%\FrostSSH\vault.json</c>).
+    /// </summary>
     public VaultService(string? vaultFilePath = null, IDataProtector? protector = null)
     {
         _protector = protector ?? new WindowsDpapiProtector();
@@ -36,6 +45,7 @@ public sealed class VaultService
         }
     }
 
+    /// <summary>Loads the vault asynchronously from disk, creating an empty vault in memory if none exists yet.</summary>
     public async Task LoadAsync(CancellationToken ct = default)
     {
         await _lock.WaitAsync(ct);
@@ -60,6 +70,10 @@ public sealed class VaultService
         }
     }
 
+    /// <summary>
+    /// Performs lazy synchronous initialization so callers on WinUI 3's synchronous <c>OnLaunched</c> path
+    /// can read settings safely without deadlocking or awaiting prior to window activation.
+    /// </summary>
     private void EnsureLoadedSync()
     {
         if (_loaded)
@@ -109,6 +123,10 @@ public sealed class VaultService
         VaultChanged?.Invoke(this, EventArgs.Empty);
     }
 
+    /// <summary>
+    /// Atomically writes the serialized vault to a temporary sibling file and swaps it into place
+    /// so an interrupted write can never corrupt <see cref="VaultFilePath"/>.
+    /// </summary>
     private async Task SaveInternalAsync(CancellationToken ct)
     {
         string? dir = Path.GetDirectoryName(VaultFilePath);

@@ -7,6 +7,9 @@ using Renci.SshNet.Sftp;
 
 namespace FrostSSH.Core.Services;
 
+/// <summary>
+/// Represents a single file or directory item on a remote SSH host.
+/// </summary>
 public sealed record RemoteFileEntry(
     string Name,
     string FullPath,
@@ -15,12 +18,16 @@ public sealed record RemoteFileEntry(
     DateTimeOffset ModifiedAt,
     string Permissions);
 
+/// <summary>
+/// Progress update reported while uploading or downloading a file over SCP or SFTP.
+/// </summary>
 public sealed record TransferProgress(
     string FileName,
     long BytesTransferred,
     long TotalBytes,
     bool IsUpload)
 {
+    /// <summary>Completion percentage clamped to <c>[0, 100]</c>.</summary>
     public double Percentage => TotalBytes > 0 ? Math.Clamp((double)BytesTransferred / TotalBytes * 100.0, 0, 100) : 0;
 }
 
@@ -119,6 +126,11 @@ public sealed class ScpTransferService : IAsyncDisposable
         _factory = factory;
     }
 
+    /// <summary>
+    /// Connects to <paramref name="host"/>, probing SFTP for directory browsing while maintaining an SSH/SCP channel
+    /// for SCP transfers and fallback listing on SFTP-disabled servers.
+    /// </summary>
+    /// <returns>The initial remote working directory path.</returns>
     public async Task<string> ConnectAsync(
         HostProfile host,
         RuntimeCredentials? runtimeCreds = null,
@@ -164,6 +176,7 @@ public sealed class ScpTransferService : IAsyncDisposable
         return CurrentRemoteDirectory;
     }
 
+    /// <summary>Lists entries in <paramref name="path"/> and updates <see cref="CurrentRemoteDirectory"/>.</summary>
     public async Task<IReadOnlyList<RemoteFileEntry>> ListRemoteDirectoryAsync(string path, CancellationToken ct = default)
     {
         EnsureConnected();
@@ -215,6 +228,7 @@ public sealed class ScpTransferService : IAsyncDisposable
         return RemoteLsParser.Parse(output, targetPath);
     }
 
+    /// <summary>Uploads a single local file into <paramref name="remoteDirectory"/> via SCP or SFTP.</summary>
     public async Task UploadFileAsync(
         string localFilePath,
         string remoteDirectory,
@@ -268,6 +282,7 @@ public sealed class ScpTransferService : IAsyncDisposable
         progress?.Report(new TransferProgress(fileInfo.Name, fileInfo.Length, fileInfo.Length, IsUpload: true));
     }
 
+    /// <summary>Downloads a single remote file into <paramref name="localDirectory"/> via SCP or SFTP.</summary>
     public async Task DownloadFileAsync(
         RemoteFileEntry remoteEntry,
         string localDirectory,
@@ -316,6 +331,7 @@ public sealed class ScpTransferService : IAsyncDisposable
         progress?.Report(new TransferProgress(remoteEntry.Name, remoteEntry.SizeBytes, remoteEntry.SizeBytes, IsUpload: false));
     }
 
+    /// <summary>Recursively uploads a local folder and all nested files/subfolders to <paramref name="remoteParentDirectory"/>.</summary>
     public async Task UploadDirectoryAsync(
         string localDirectoryPath,
         string remoteParentDirectory,
@@ -353,6 +369,7 @@ public sealed class ScpTransferService : IAsyncDisposable
         }
     }
 
+    /// <summary>Recursively downloads a remote directory and all nested files/subfolders into <paramref name="localParentDirectory"/>.</summary>
     public async Task DownloadDirectoryAsync(
         RemoteFileEntry remoteDirEntry,
         string localParentDirectory,
@@ -379,6 +396,10 @@ public sealed class ScpTransferService : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Resolves the initial local directory for SCP: uses <paramref name="configuredPath"/> if valid and existing,
+    /// otherwise falls back to the current Windows user's home folder.
+    /// </summary>
     public static string ResolveDefaultLocalDirectory(string? configuredPath)
     {
         if (!string.IsNullOrWhiteSpace(configuredPath) && Directory.Exists(configuredPath.Trim()))
@@ -466,6 +487,7 @@ public sealed class ScpTransferService : IAsyncDisposable
         }
     }
 
+    /// <summary>Applies Unix octal permissions (e.g. <c>644</c> or <c>0755</c>) to a remote file or directory.</summary>
     public async Task ChangeRemotePermissionsAsync(string remotePath, string octalMode, CancellationToken ct = default)
     {
         EnsureConnected();

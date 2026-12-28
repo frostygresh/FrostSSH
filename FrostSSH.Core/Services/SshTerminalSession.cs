@@ -5,6 +5,9 @@ using Renci.SshNet.Common;
 
 namespace FrostSSH.Core.Services;
 
+/// <summary>
+/// Connection lifecycle states for an interactive <see cref="SshTerminalSession"/>.
+/// </summary>
 public enum SessionConnectionState
 {
     Disconnected,
@@ -13,6 +16,10 @@ public enum SessionConnectionState
     Error
 }
 
+/// <summary>
+/// Manages a live SSH interactive shell session (<see cref="SshClient"/> + <see cref="ShellStream"/>),
+/// event-driven UTF-8 output decoding, PTY window resizing, and auto-started host tunnels.
+/// </summary>
 public sealed class SshTerminalSession : IAsyncDisposable
 {
     private readonly SshConnectionFactory _factory;
@@ -42,6 +49,10 @@ public sealed class SshTerminalSession : IAsyncDisposable
         _factory = factory;
     }
 
+    /// <summary>
+    /// Connects to the target SSH host, opens a PTY shell with the configured <c>TERM</c> type and dimensions,
+    /// starts any auto-start tunnels linked to this host, and begins streaming output via <see cref="OutputReceived"/>.
+    /// </summary>
     public async Task ConnectAsync(
         uint columns,
         uint rows,
@@ -129,6 +140,10 @@ public sealed class SshTerminalSession : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Drains all buffered incoming bytes from <see cref="ShellStream"/> using a persistent UTF-8 decoder
+    /// so multi-byte characters split across SSH packets are reassembled without corruption.
+    /// </summary>
     private void DrainStream(ShellStream stream)
     {
         byte[] buffer = new byte[8192];
@@ -217,6 +232,7 @@ public sealed class SshTerminalSession : IAsyncDisposable
         }
     }
 
+    /// <summary>Sends UTF-8 encoded user keystrokes or pasted text to the remote PTY shell.</summary>
     public async Task SendInputAsync(string data, CancellationToken ct = default)
     {
         if (_shellStream is null || _client?.IsConnected != true || string.IsNullOrEmpty(data))
@@ -240,6 +256,7 @@ public sealed class SshTerminalSession : IAsyncDisposable
         }
     }
 
+    /// <summary>Notifies the remote PTY of updated terminal grid dimensions (SSH <c>window-change</c> request).</summary>
     public void Resize(uint columns, uint rows)
     {
         if (_shellStream is null || _client?.IsConnected != true || columns == 0 || rows == 0)
@@ -257,6 +274,7 @@ public sealed class SshTerminalSession : IAsyncDisposable
         }
     }
 
+    /// <summary>Stops any attached tunnels and tears down the active shell stream and SSH connection.</summary>
     public Task DisconnectAsync(bool preserveErrorState = false)
     {
         foreach (ForwardedPort port in _attachedPorts)

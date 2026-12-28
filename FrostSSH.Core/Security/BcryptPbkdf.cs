@@ -4,25 +4,31 @@ using System.Security.Cryptography;
 namespace FrostSSH.Core.Security;
 
 /// <summary>
-/// OpenSSH / OpenBSD bcrypt_pbkdf implementation for encrypting OpenSSH v1 private keys.
+/// OpenSSH / OpenBSD <c>bcrypt_pbkdf</c> key derivation function used to derive the AES-256-CTR
+/// key and IV when encrypting OpenSSH v1 private keys with a passphrase.
 /// </summary>
 internal static class BcryptPbkdf
 {
     private const int BcryptWords = 8;
-    private const int BcryptHashLen = BcryptWords * 4; // 32 bytes
+    private const int BcryptHashLen = BcryptWords * 4; // 32 bytes per block
 
-    // "OxychromaticBlowfishSwatDynamite"
+    // Standard OpenBSD bcrypt_pbkdf magic ciphertext: "OxychromaticBlowfishSwatDynamite"
     private static readonly uint[] CipherTextInit =
     [
         0x4f787963, 0x68726f6d, 0x61746963, 0x426c6f77,
         0x66697368, 0x53776174, 0x44796e61, 0x6d697465
     ];
 
+    /// <summary>
+    /// Derives <paramref name="keyLength"/> bytes from <paramref name="password"/> and <paramref name="salt"/>
+    /// using <paramref name="rounds"/> iterations of OpenBSD <c>bcrypt_pbkdf</c>.
+    /// </summary>
     public static byte[] DeriveKey(byte[] password, byte[] salt, int rounds, int keyLength)
     {
         if (rounds < 1) throw new ArgumentOutOfRangeException(nameof(rounds));
         if (keyLength < 1) throw new ArgumentOutOfRangeException(nameof(keyLength));
 
+        // Number of 32-byte blocks needed; bytes from each block are interleaved across the output buffer.
         int stride = (keyLength + BcryptHashLen - 1) / BcryptHashLen;
         int amt = (keyLength + stride - 1) / stride;
 
@@ -38,6 +44,7 @@ internal static class BcryptPbkdf
         {
             for (int count = 1; count <= stride; count++)
             {
+                // Append 1-based big-endian block counter to the salt before hashing.
                 BinaryPrimitives.WriteUInt32BigEndian(countSalt.AsSpan(salt.Length, 4), (uint)count);
                 byte[] sha2Salt = SHA512.HashData(countSalt);
 
@@ -54,6 +61,7 @@ internal static class BcryptPbkdf
                     }
                 }
 
+                // Interleave block bytes across the output per the OpenBSD bcrypt_pbkdf layout.
                 amt = Math.Min(amt, keyLength);
                 for (int i = 0; i < BcryptHashLen; i++)
                 {
@@ -75,6 +83,9 @@ internal static class BcryptPbkdf
         }
     }
 
+    /// <summary>
+    /// Runs the 64-round EksBlowfish key schedule and 64-round ECB encryption over <see cref="CipherTextInit"/>.
+    /// </summary>
     private static void BcryptHash(byte[] sha2Pass, byte[] sha2Salt, byte[] output)
     {
         var state = new BlowfishState();

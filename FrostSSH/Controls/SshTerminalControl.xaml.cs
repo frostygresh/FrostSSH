@@ -11,6 +11,10 @@ using Windows.UI;
 
 namespace FrostSSH.Controls;
 
+/// <summary>
+/// UserControl hosting a single live SSH terminal tab backed by <see cref="WebView2"/> + offline <c>xterm.js</c>
+/// and <see cref="SshTerminalSession"/>.
+/// </summary>
 public sealed partial class SshTerminalControl : UserControl
 {
     private readonly HostProfile _host;
@@ -62,6 +66,7 @@ public sealed partial class SshTerminalControl : UserControl
             core.Settings.AreDefaultContextMenusEnabled = false;
             core.Settings.IsZoomControlEnabled = false;
 
+            // Map a virtual HTTPS origin to the local Assets/Terminal folder so bundled xterm.js loads offline.
             string terminalFolder = Path.Combine(AppContext.BaseDirectory, "Assets", "Terminal");
             core.SetVirtualHostNameToFolderMapping(
                 "frostssh.local",
@@ -268,6 +273,9 @@ public sealed partial class SshTerminalControl : UserControl
         }
     }
 
+    /// <summary>
+    /// Moves both WinUI XAML keyboard focus and internal <c>xterm.js</c> input focus to this terminal pane.
+    /// </summary>
     public void FocusTerminal()
     {
         if (_disposed) return;
@@ -301,6 +309,7 @@ public sealed partial class SshTerminalControl : UserControl
         await ConnectInternalAsync(runtimeCreds: null);
     }
 
+    /// <summary>Unsubscribes events and disconnects/disposes the underlying SSH session when the tab closes.</summary>
     public async Task CloseSessionAsync()
     {
         if (_disposed) return;

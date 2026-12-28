@@ -8,6 +8,10 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace FrostSSH;
 
+/// <summary>
+/// Primary application window hosting the Mica title bar, <see cref="NavigationView"/> shell,
+/// live session/tunnel badges, and graceful shutdown cleanup.
+/// </summary>
 public sealed partial class MainWindow : Window
 {
     private TerminalPage? _terminalPage;
@@ -116,6 +120,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    // SelectionChanged can fire during InitializeComponent before NavFrame is wired; ignore until ready.
     private void NavView_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
         if (NavFrame is null)

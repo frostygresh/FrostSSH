@@ -10,8 +10,13 @@ using WinRT.Interop;
 
 namespace FrostSSH.Pages;
 
+/// <summary>
+/// Encrypted vault management page for generating, importing, exporting, and deleting SSH key pairs
+/// as well as managing DPAPI-encrypted reusable SSH passwords.
+/// </summary>
 public sealed partial class SecretsPage : Page
 {
+    /// <summary>Display projection for a stored SSH key entry.</summary>
     public sealed class KeyListItem
     {
         public Guid Id { get; init; }
@@ -22,6 +27,7 @@ public sealed partial class SecretsPage : Page
         public Visibility PassphraseBadgeVisibility { get; init; }
     }
 
+    /// <summary>Display projection for a stored password credential.</summary>
     public sealed class CredListItem
     {
         public Guid Id { get; init; }

@@ -6,6 +6,10 @@ using Xunit;
 
 namespace FrostSSH.Tests;
 
+/// <summary>
+/// Unit tests verifying OpenSSH v1 key generation (Ed25519, RSA, ECDSA) with and without
+/// bcrypt + AES-256-CTR passphrase encryption against SSH.NET's <see cref="PrivateKeyFile"/> parser.
+/// </summary>
 public sealed class SshKeyGeneratorTests
 {
     private readonly SshKeyGeneratorService _generator = new();

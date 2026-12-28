@@ -7,6 +7,10 @@ using Microsoft.UI.Xaml.Controls;
 
 namespace FrostSSH.Pages;
 
+/// <summary>
+/// Multi-tabbed SSH terminal workspace (<see cref="NavigationCacheMode.Required"/> keeps live tabs connected
+/// while navigating to other FrostSSH views).
+/// </summary>
 public sealed partial class TerminalPage : Page
 {
     public TerminalPage()
@@ -15,6 +19,7 @@ public sealed partial class TerminalPage : Page
         UpdateEmptyState();
     }
 
+    /// <summary>Creates and activates a new <see cref="SshTerminalControl"/> tab for <paramref name="host"/>.</summary>
     public void OpenSession(HostProfile host, RuntimeCredentials? runtimeCreds = null)
     {
         var terminalControl = new SshTerminalControl(host, runtimeCreds);
@@ -150,6 +155,7 @@ public sealed partial class TerminalPage : Page
         OpenSession(adHoc);
     }
 
+    /// <summary>Gracefully disconnects and disposes all open terminal tabs during window shutdown.</summary>
     public async Task CloseAllSessionsAsync()
     {
         foreach (object item in SessionsTabView.TabItems.ToList())

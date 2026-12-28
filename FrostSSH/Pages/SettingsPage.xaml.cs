@@ -9,6 +9,10 @@ using WinRT.Interop;
 
 namespace FrostSSH.Pages;
 
+/// <summary>
+/// Application preferences page configuring terminal emulation defaults, visual themes, fonts,
+/// default SCP transfer engine/local folder, host key verification, and pinned known hosts.
+/// </summary>
 public sealed partial class SettingsPage : Page
 {
     private bool _loading = true;

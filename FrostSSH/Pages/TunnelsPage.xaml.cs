@@ -10,8 +10,13 @@ using Windows.UI;
 
 namespace FrostSSH.Pages;
 
+/// <summary>
+/// Optional SSH port-forwarding management page for creating, starting, stopping, and logging
+/// Local (<c>-L</c>), Remote (<c>-R</c>), and Dynamic SOCKS5 (<c>-D</c>) tunnels.
+/// </summary>
 public sealed partial class TunnelsPage : Page
 {
+    /// <summary>Display projection combining a saved <see cref="TunnelProfile"/> with live runtime state.</summary>
     public sealed class TunnelListItem
     {
         public Guid Id { get; init; }

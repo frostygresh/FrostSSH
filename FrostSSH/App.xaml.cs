@@ -4,6 +4,10 @@ using Microsoft.UI.Xaml;
 
 namespace FrostSSH;
 
+/// <summary>
+/// WinUI 3 application entry point responsible for initializing the vault, activating <see cref="MainWindow"/>,
+/// and capturing unhandled exceptions to <c>%LocalAppData%\FrostSSH\crash.log</c>.
+/// </summary>
 public partial class App : Application
 {
     private Window? _window;
@@ -51,6 +55,9 @@ public partial class App : Application
         WriteCrashLog("TaskScheduler.UnobservedTaskException", e.Exception);
     }
 
+    /// <summary>
+    /// Appends diagnostic details for an unhandled exception to <c>%LocalAppData%\FrostSSH\crash.log</c>.
+    /// </summary>
     public static void WriteCrashLog(string source, Exception? ex)
     {
         try

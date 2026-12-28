@@ -8,8 +8,13 @@ using Microsoft.UI.Xaml.Navigation;
 
 namespace FrostSSH.Pages;
 
+/// <summary>
+/// Landing page offering Quick Connect, searchable saved SSH hosts, CRUD editing,
+/// and toggleable List, Compact List, and Tile display modes.
+/// </summary>
 public sealed partial class HostsPage : Page
 {
+    /// <summary>Display projection bound to List, Compact, and Tile templates.</summary>
     public sealed class HostListItem
     {
         public Guid Id { get; init; }
@@ -100,6 +105,7 @@ public sealed partial class HostsPage : Page
         ApplyViewMode(_viewMode);
     }
 
+    /// <summary>Switches active host list presentation and persists the preference to app settings.</summary>
     private void ApplyViewMode(HostsViewMode mode)
     {
         _viewMode = mode;
