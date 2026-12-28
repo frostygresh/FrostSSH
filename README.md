@@ -92,3 +92,4 @@ dotnet run --project FrostSSH/FrostSSH.csproj -p:Platform=x64
 ```powershell
 dotnet test FrostSSH.Tests/FrostSSH.Tests.csproj
 ```
+
