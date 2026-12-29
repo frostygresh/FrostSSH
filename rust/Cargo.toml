@@ -40,3 +40,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security_Cryptography",
     "Win32_System_Memory",
 ] }
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
+
+[profile.release.build-override]
+debug = false

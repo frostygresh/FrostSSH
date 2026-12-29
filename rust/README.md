@@ -26,3 +26,13 @@ cargo run --release --bin frostssh
 cd rust
 cargo test --workspace
 ```
+
+## Build Windows MSI Installer
+
+Uses the repository's WiX Toolset v5 (`dotnet tool restore` if not yet restored):
+
+```powershell
+.\Installer\build-rust-installer.ps1 -Version 1.0.0
+```
+
+This builds an optimized release binary (with the FrostSSH icon and Windows version metadata embedded) and outputs `artifacts\FrostSSH-Rust-v1.0.0-win-x64.msi`. Pass `-Arch arm64` or `-Arch all` if the `aarch64-pc-windows-msvc` Rust target is installed.

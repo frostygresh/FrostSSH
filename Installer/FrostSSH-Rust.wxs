@@ -1,0 +1,65 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package Name="FrostSSH (Rust)"
+           Manufacturer="Brian Frost"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="B9E5C3F2-7D8A-4C64-8F21-4E6B9D8E52C1"
+           Scope="perMachine">
+
+    <SummaryInformation Description="FrostSSH (Rust Edition) — Pure-Rust Native SSH Client, Encrypted Vault, SCP GUI &amp; Tunnel Manager ($(var.ArchLabel))"
+                        Manufacturer="Brian Frost" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of FrostSSH (Rust) is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Application icon shown in Windows Installed Apps and shortcuts -->
+    <Icon Id="FrostSshRustIcon" SourceFile="FrostSSH\Assets\AppIcon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="FrostSshRustIcon" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/frostygresh/FrostSSH" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/frostygresh/FrostSSH" />
+
+    <!-- Graphical Setup Wizard with GPL-3.0 license agreement and install folder selector -->
+    <WixVariable Id="WixUILicenseRtf" Value="Installer\License.rtf" />
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="FrostSSH Rust" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="FrostSSH (Rust)" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <!-- Single self-contained Rust executable with Start Menu & Desktop shortcuts -->
+    <Component Id="MainExecutable" Directory="INSTALLFOLDER" Guid="8D4C29F5-5F66-4B3A-8A71-3F25EA7C3102">
+      <File Id="FrostSshRustExe" Source="$(var.ExePath)" Name="FrostSSH.exe" KeyPath="yes" />
+      <Shortcut Id="StartMenuShortcut"
+                Directory="ApplicationProgramsFolder"
+                Name="FrostSSH (Rust)"
+                Description="FrostSSH (Rust Edition) — Native SSH Client, SCP GUI &amp; Tunnel Manager"
+                Target="[INSTALLFOLDER]FrostSSH.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="FrostSshRustIcon" />
+      <Shortcut Id="DesktopShortcut"
+                Directory="DesktopFolder"
+                Name="FrostSSH (Rust)"
+                Description="FrostSSH (Rust Edition) — Native SSH Client, SCP GUI &amp; Tunnel Manager"
+                Target="[INSTALLFOLDER]FrostSSH.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="FrostSshRustIcon" />
+      <RemoveFolder Id="CleanUpStartMenuFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+    </Component>
+
+    <Component Id="LicenseFile" Directory="INSTALLFOLDER" Guid="9E5D3AF6-6077-4C4B-9B82-4036FB8D4213">
+      <File Id="GplLicense" Source="LICENSE" Name="LICENSE.txt" KeyPath="yes" />
+    </Component>
+
+    <Feature Id="ProductFeature" Title="FrostSSH (Rust)" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="LicenseFile" />
+    </Feature>
+  </Package>
+</Wix>
