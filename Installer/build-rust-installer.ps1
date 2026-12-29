@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.0.1",
     [ValidateSet("x64", "arm64", "all")]
     [string]$Arch = "x64",
     [switch]$SkipCargoBuild
@@ -9,17 +9,11 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = "1"
 
-function Find-VsDevBatch {
-    param([string]$TargetArch)
-    $batName = if ($TargetArch -eq "arm64") { "vcvarsamd64_arm64.bat" } else { "vcvars64.bat" }
-
+function Find-VsInstallRoot {
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
     if (Test-Path $vswhere) {
         $installPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
-        if ($installPath) {
-            $candidate = Join-Path $installPath "VC\Auxiliary\Build\$batName"
-            if (Test-Path $candidate) { return $candidate }
-        }
+        if ($installPath -and (Test-Path $installPath)) { return $installPath }
     }
 
     $roots = @(
@@ -34,13 +28,51 @@ function Find-VsDevBatch {
         if (-not (Test-Path $vsRoot)) { continue }
         foreach ($verDir in (Get-ChildItem $vsRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
             foreach ($editionDir in (Get-ChildItem $verDir.FullName -Directory -ErrorAction SilentlyContinue)) {
-                $candidate = Join-Path $editionDir.FullName "VC\Auxiliary\Build\$batName"
-                if (Test-Path $candidate) { return $candidate }
+                if (Test-Path (Join-Path $editionDir.FullName "VC\Auxiliary\Build\vcvars64.bat")) {
+                    return $editionDir.FullName
+                }
             }
         }
     }
 
     return $null
+}
+
+function Find-Arm64CrossLinkerSetup {
+    param([string]$VsRoot)
+
+    $msvcRoot = Join-Path $VsRoot "VC\Tools\MSVC"
+    if (-not (Test-Path $msvcRoot)) { return $null }
+
+    $msvcVer = Get-ChildItem $msvcRoot -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending |
+        Where-Object {
+            (Test-Path (Join-Path $_.FullName "bin\Hostx64\x64\link.exe")) -and
+            (Test-Path (Join-Path $_.FullName "lib\arm64\msvcrt.lib"))
+        } |
+        Select-Object -First 1
+
+    if (-not $msvcVer) { return $null }
+
+    $sdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\Lib"
+    if (-not (Test-Path $sdkRoot)) { return $null }
+
+    $sdkVer = Get-ChildItem $sdkRoot -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending |
+        Where-Object {
+            (Test-Path (Join-Path $_.FullName "um\arm64")) -and
+            (Test-Path (Join-Path $_.FullName "ucrt\arm64"))
+        } |
+        Select-Object -First 1
+
+    if (-not $sdkVer) { return $null }
+
+    return @{
+        LinkExe  = Join-Path $msvcVer.FullName "bin\Hostx64\x64\link.exe"
+        MsvcLib  = Join-Path $msvcVer.FullName "lib\arm64"
+        SdkUm    = Join-Path $sdkVer.FullName "um\arm64"
+        SdkUcrt  = Join-Path $sdkVer.FullName "ucrt\arm64"
+    }
 }
 
 # 1. Generate RTF license from root GPL-3.0 LICENSE file for WiX UI
@@ -59,6 +91,7 @@ $artifactsDir = Join-Path $repoRoot "artifacts"
 New-Item -ItemType Directory -Force -Path $artifactsDir | Out-Null
 
 $hostArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
+$vsRoot = Find-VsInstallRoot
 
 foreach ($t in $selectedTargets) {
     $isNativeHost = ($t.Arch -eq $hostArch)
@@ -70,20 +103,43 @@ foreach ($t in $selectedTargets) {
 
     if (-not $SkipCargoBuild) {
         Write-Host "Building Rust release binary ($($t.Label) / $($t.RustTarget))..."
-        $vcvars = Find-VsDevBatch -TargetArch $t.Arch
+        $vcvars64 = if ($vsRoot) { Join-Path $vsRoot "VC\Auxiliary\Build\vcvars64.bat" } else { $null }
+        $vcvarsArm64 = if ($vsRoot) { Join-Path $vsRoot "VC\Auxiliary\Build\vcvarsamd64_arm64.bat" } else { $null }
         $targetArg = if ($isNativeHost) { "" } else { " --target $($t.RustTarget)" }
         $cargoCmd = "cargo build --release --manifest-path rust\Cargo.toml$targetArg --bin frostssh"
 
-        Push-Location $repoRoot
-        try {
-            if ($vcvars) {
-                Write-Host "Using MSVC environment: $vcvars"
-                $tempBat = Join-Path $env:TEMP "frostssh-cargo-build.cmd"
+        $tempLinkerBat = $null
+        $envLines = @()
+        $vcvarsToUse = $vcvars64
+
+        if ($t.Arch -eq "arm64" -and -not $isNativeHost) {
+            $arm64Check = if ($vsRoot) { Find-Arm64CrossLinkerSetup -VsRoot $vsRoot } else { $null }
+            if (-not $arm64Check) {
+                throw "MSVC ARM64 CRT libraries (lib\arm64\msvcrt.lib) were not found. Open Visual Studio Installer -> Modify -> Individual components -> install 'MSVC C++ ARM64/ARM64EC build tools (Latest)', then re-run."
+            }
+            if ($vcvarsArm64 -and (Test-Path $vcvarsArm64) -and (Test-Path (Join-Path $vsRoot "VC\Tools\MSVC\*\bin\Hostx64\arm64\link.exe"))) {
+                $vcvarsToUse = $vcvarsArm64
+            } else {
+                $tempLinkerBat = Join-Path $env:TEMP "frostssh-arm64-link.cmd"
                 @(
                     "@echo off"
-                    "call `"$vcvars`" >nul || exit /b 1"
-                    $cargoCmd
-                ) | Set-Content -Path $tempBat -Encoding ASCII
+                    "`"$($arm64Check.LinkExe)`" /LIBPATH:`"$($arm64Check.MsvcLib)`" /LIBPATH:`"$($arm64Check.SdkUm)`" /LIBPATH:`"$($arm64Check.SdkUcrt)`" %*"
+                ) | Set-Content -Path $tempLinkerBat -Encoding ASCII
+                $envLines += "set `"CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=$tempLinkerBat`""
+                Write-Host "Configured ARM64 cross-linker wrapper using $($arm64Check.MsvcLib)"
+            }
+        }
+
+        Push-Location $repoRoot
+        try {
+            if ($vcvarsToUse -and (Test-Path $vcvarsToUse)) {
+                Write-Host "Using MSVC environment: $vcvarsToUse"
+                $tempBat = Join-Path $env:TEMP "frostssh-cargo-build.cmd"
+                $lines = @(
+                    "@echo off"
+                    "call `"$vcvarsToUse`" >nul || exit /b 1"
+                ) + $envLines + @($cargoCmd)
+                $lines | Set-Content -Path $tempBat -Encoding ASCII
                 try {
                     & cmd.exe /c $tempBat
                 }
@@ -98,6 +154,7 @@ foreach ($t in $selectedTargets) {
             }
         }
         finally {
+            if ($tempLinkerBat) { Remove-Item $tempLinkerBat -ErrorAction SilentlyContinue }
             Pop-Location
         }
     }
