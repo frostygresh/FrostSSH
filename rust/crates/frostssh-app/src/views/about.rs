@@ -22,7 +22,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.label(
-                            RichText::new("FrostSSH v1.0.0")
+                            RichText::new(format!("FrostSSH v{}", env!("CARGO_PKG_VERSION")))
                                 .size(24.0)
                                 .strong()
                                 .color(t.text_primary),
