@@ -371,6 +371,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                 },
                             );
 
+                            ui.add_space(4.0);
                             let scroll_h = ui.available_height().max(80.0);
                             egui::ScrollArea::vertical()
                                 .id_salt("local_files_scroll")
@@ -878,37 +879,39 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                                 );
                                             },
                                         );
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                ui.add_space(4.0);
-                                                ui.allocate_ui_with_layout(
-                                                    Vec2::new(perms_col_w, 16.0),
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        ui.label(
-                                                            RichText::new("Perms")
-                                                                .size(11.5)
-                                                                .color(t.text_tertiary),
-                                                        );
-                                                    },
-                                                );
-                                                ui.allocate_ui_with_layout(
-                                                    Vec2::new(size_col_w, 16.0),
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        ui.label(
-                                                            RichText::new("Size")
-                                                                .size(11.5)
-                                                                .color(t.text_tertiary),
-                                                        );
-                                                    },
-                                                );
-                                            },
-                                        );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.add_space(4.0);
+                                                    ui.allocate_ui_with_layout(
+                                                        Vec2::new(perms_col_w, 16.0),
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            ui.label(
+                                                                RichText::new("Perms")
+                                                                    .size(11.5)
+                                                                    .color(t.text_tertiary),
+                                                            );
+                                                        },
+                                                    );
+                                                    ui.add_space(10.0);
+                                                    ui.allocate_ui_with_layout(
+                                                        Vec2::new(size_col_w, 16.0),
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            ui.label(
+                                                                RichText::new("Size")
+                                                                    .size(11.5)
+                                                                    .color(t.text_tertiary),
+                                                            );
+                                                        },
+                                                    );
+                                                },
+                                            );
                                     },
                                 );
 
+                                ui.add_space(4.0);
                                 let scroll_h = ui.available_height().max(80.0);
                                 egui::ScrollArea::vertical()
                                     .id_salt("remote_files_scroll")
@@ -998,6 +1001,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                                             );
                                                         },
                                                     );
+                                                    ui.add_space(10.0);
                                                     ui.allocate_ui_with_layout(
                                                         Vec2::new(size_col_w, 18.0),
                                                         Layout::right_to_left(Align::Center),

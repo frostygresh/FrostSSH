@@ -7,7 +7,8 @@ use russh::ChannelMsg;
 use russh::client::Handle;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::FileAttributes;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
 
 use crate::ls_parser::{
     RemoteFileEntry, TransferProgress, combine_remote_path, escape_posix_arg, parse_remote_ls,
@@ -533,6 +534,103 @@ async fn exec_command(handle: &Handle<FrostSshHandler>, command: &str) -> Result
     ))
 }
 
+/// Buffered reader backed by an unbounded channel fed by a dedicated `ChannelReadHalf`
+/// drainer task. Continuously draining `ChannelReadHalf` ensures `russh`'s bounded
+/// `ChannelMsg` queue never fills with `WindowAdjusted` notifications during large uploads.
+struct ScpChannelReader {
+    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl ScpChannelReader {
+    fn spawn(mut read_half: russh::ChannelReadHalf) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            while let Some(msg) = read_half.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => {
+                        if !data.is_empty() && tx.send(data.to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    // Actively drain WindowAdjusted, Success, Failure, ExtendedData, etc.
+                    _ => {}
+                }
+            }
+        });
+        Self {
+            rx,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+
+    async fn fill(&mut self) -> Result<bool> {
+        if self.pos < self.buf.len() {
+            return Ok(true);
+        }
+        self.buf.clear();
+        self.pos = 0;
+        match self.rx.recv().await {
+            Some(chunk) => {
+                self.buf = chunk;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn read_byte(&mut self) -> Result<u8> {
+        if !self.fill().await? {
+            return Err(anyhow!("Unexpected EOF on SCP channel"));
+        }
+        let b = self.buf[self.pos];
+        self.pos += 1;
+        Ok(b)
+    }
+
+    async fn read_line_lossy(&mut self) -> Result<String> {
+        let mut line = Vec::new();
+        loop {
+            if !self.fill().await? {
+                break;
+            }
+            let b = self.buf[self.pos];
+            self.pos += 1;
+            line.push(b);
+            if b == b'\n' {
+                break;
+            }
+        }
+        Ok(String::from_utf8_lossy(&line).into_owned())
+    }
+
+    async fn read_chunk(&mut self, max_len: usize) -> Result<Vec<u8>> {
+        if !self.fill().await? {
+            return Ok(Vec::new());
+        }
+        let avail = self.buf.len() - self.pos;
+        let take = avail.min(max_len);
+        let out = self.buf[self.pos..self.pos + take].to_vec();
+        self.pos += take;
+        Ok(out)
+    }
+
+    async fn check_ack(&mut self) -> Result<()> {
+        let status = self.read_byte().await?;
+        match status {
+            0 => Ok(()),
+            1 | 2 => {
+                let msg = self.read_line_lossy().await.unwrap_or_default();
+                Err(anyhow!("SCP error: {}", msg.trim()))
+            }
+            other => Err(anyhow!("Unexpected SCP status byte: {other}")),
+        }
+    }
+}
+
 /// Pure-Rust SCP sink upload (`scp -t <remote_path>`).
 async fn scp_upload_file<F>(
     handle: &Handle<FrostSshHandler>,
@@ -549,16 +647,16 @@ where
     let cmd = format!("scp -t {}", escape_posix_arg(remote_path));
     channel.exec(true, cmd).await?;
 
-    let stream = channel.into_stream();
-    let (rd, mut wr) = tokio::io::split(stream);
-    let mut reader = BufReader::new(rd);
+    let (read_half, write_half) = channel.split();
+    let mut reader = ScpChannelReader::spawn(read_half);
+    let mut writer = write_half.make_writer();
 
-    check_scp_ack(&mut reader).await?;
+    reader.check_ack().await?;
 
     let header = format!("C0644 {total_bytes} {file_name}\n");
-    wr.write_all(header.as_bytes()).await?;
-    wr.flush().await?;
-    check_scp_ack(&mut reader).await?;
+    writer.write_all(header.as_bytes()).await?;
+    writer.flush().await?;
+    reader.check_ack().await?;
 
     let mut file = tokio::fs::File::open(local_path).await?;
     let mut buf = vec![0u8; 64 * 1024];
@@ -568,7 +666,7 @@ where
         if n == 0 {
             break;
         }
-        wr.write_all(&buf[..n]).await?;
+        writer.write_all(&buf[..n]).await?;
         sent += n as u64;
         progress(TransferProgress {
             file_name: file_name.to_string(),
@@ -579,10 +677,11 @@ where
     }
 
     // Trailing null byte signals end of file payload in SCP protocol.
-    wr.write_all(&[0u8]).await?;
-    wr.flush().await?;
-    check_scp_ack(&mut reader).await?;
-    let _ = wr.shutdown().await;
+    writer.write_all(&[0u8]).await?;
+    writer.flush().await?;
+    reader.check_ack().await?;
+    let _ = write_half.eof().await;
+    let _ = write_half.close().await;
     Ok(())
 }
 
@@ -601,19 +700,21 @@ where
     let cmd = format!("scp -f {}", escape_posix_arg(remote_path));
     channel.exec(true, cmd).await?;
 
-    let stream = channel.into_stream();
-    let (rd, mut wr) = tokio::io::split(stream);
-    let mut reader = BufReader::new(rd);
+    let (read_half, write_half) = channel.split();
+    let mut reader = ScpChannelReader::spawn(read_half);
+    let mut writer = write_half.make_writer();
 
     // Send initial NUL ready byte.
-    wr.write_all(&[0u8]).await?;
-    wr.flush().await?;
+    writer.write_all(&[0u8]).await?;
+    writer.flush().await?;
 
-    let mut line = String::new();
-    reader.read_line(&mut line).await?;
+    let line = reader.read_line_lossy().await?;
     let trimmed = line.trim_end_matches(['\r', '\n']);
 
-    if let Some(rest) = trimmed.strip_prefix('\x01').or_else(|| trimmed.strip_prefix('\x02')) {
+    if let Some(rest) = trimmed
+        .strip_prefix('\x01')
+        .or_else(|| trimmed.strip_prefix('\x02'))
+    {
         return Err(anyhow!("Remote SCP error: {rest}"));
     }
 
@@ -629,23 +730,22 @@ where
         .with_context(|| format!("Invalid SCP file size '{size_str}'"))?;
 
     // Acknowledge header so server begins sending file bytes.
-    wr.write_all(&[0u8]).await?;
-    wr.flush().await?;
+    writer.write_all(&[0u8]).await?;
+    writer.flush().await?;
 
     let mut file = tokio::fs::File::create(local_target).await?;
     let mut remaining = total_bytes;
     let mut received = 0u64;
-    let mut buf = vec![0u8; 64 * 1024];
 
     while remaining > 0 {
-        let to_read = (remaining as usize).min(buf.len());
-        let n = reader.read(&mut buf[..to_read]).await?;
-        if n == 0 {
+        let to_read = (remaining as usize).min(64 * 1024);
+        let chunk = reader.read_chunk(to_read).await?;
+        if chunk.is_empty() {
             return Err(anyhow!("Unexpected EOF during SCP download"));
         }
-        file.write_all(&buf[..n]).await?;
-        remaining -= n as u64;
-        received += n as u64;
+        file.write_all(&chunk).await?;
+        remaining -= chunk.len() as u64;
+        received += chunk.len() as u64;
         progress(TransferProgress {
             file_name: file_name.to_string(),
             bytes_transferred: received,
@@ -656,25 +756,12 @@ where
     file.flush().await?;
 
     // Read trailing status byte from server, then send final ACK.
-    check_scp_ack(&mut reader).await?;
-    wr.write_all(&[0u8]).await?;
-    wr.flush().await?;
-    let _ = wr.shutdown().await;
+    reader.check_ack().await?;
+    writer.write_all(&[0u8]).await?;
+    writer.flush().await?;
+    let _ = write_half.eof().await;
+    let _ = write_half.close().await;
     Ok(())
-}
-
-async fn check_scp_ack<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result<()> {
-    let mut status = [0u8; 1];
-    reader.read_exact(&mut status).await?;
-    match status[0] {
-        0 => Ok(()),
-        1 | 2 => {
-            let mut msg = String::new();
-            let _ = reader.read_line(&mut msg).await;
-            Err(anyhow!("SCP error: {}", msg.trim()))
-        }
-        other => Err(anyhow!("Unexpected SCP status byte: {other}")),
-    }
 }
 
 fn format_unix_mode(mode: u32, is_dir: bool, is_symlink: bool) -> String {

@@ -226,6 +226,7 @@ impl SshConnectionFactory {
 
         let mut config = client::Config::default();
         config.inactivity_timeout = None;
+        config.channel_buffer_size = 512;
         if host.keep_alive_seconds > 0 {
             config.keepalive_interval = Some(Duration::from_secs(u64::from(host.keep_alive_seconds)));
             config.keepalive_max = 3;
