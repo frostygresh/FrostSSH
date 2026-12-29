@@ -199,7 +199,7 @@ pub async fn start_forward_on_handle(
             local_target_port,
         } => {
             let bound_port = {
-                let mut h = handle.lock().await;
+                let h = handle.lock().await;
                 h.tcpip_forward(remote_bind_host.clone(), u32::from(remote_bind_port))
                     .await
                     .map_err(|e| anyhow!("Remote tcpip_forward failed: {e}"))?

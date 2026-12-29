@@ -14,7 +14,7 @@ pub use ls_parser::{
     get_parent_remote_path, parse_remote_ls, resolve_default_local_directory,
 };
 pub use models::*;
-pub use scp_sftp::ScpTransferService;
+pub use scp_sftp::{ScpTransferService, TransferCancelToken};
 pub use security::{DataProtector, WindowsDpapiProtector};
 pub use ssh_client::{
     HostKeyApprovalCallback, HostKeyPromptInfo, RuntimeCredentials, SshConnectionFactory,

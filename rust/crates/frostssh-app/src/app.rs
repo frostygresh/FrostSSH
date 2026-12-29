@@ -6,10 +6,10 @@ use egui::RichText;
 use frostssh_core::{
     AuthMethodType, HostKeyApprovalCallback, HostProfile, RemoteFileEntry, RuntimeCredentials,
     ScpTransferService, SessionConnectionState, SshConnectionFactory, SshKeyAlgorithm,
-    SshKeyGeneratorService, TerminalEvent, TerminalSessionHandle, TransferProtocol,
-    TransferProgress, TunnelManagerService, TunnelProfile, TunnelRunState, TunnelType,
-    VaultService, combine_remote_path, format_file_size, resolve_default_local_directory,
-    spawn_terminal_session,
+    SshKeyGeneratorService, TerminalEvent, TerminalSessionHandle, TransferCancelToken,
+    TransferProtocol, TransferProgress, TunnelManagerService, TunnelProfile, TunnelRunState,
+    TunnelType, VaultService, combine_remote_path, format_file_size,
+    resolve_default_local_directory, spawn_terminal_session,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
@@ -104,6 +104,7 @@ pub struct ScpPaneState {
     pub status_text: String,
     pub detail_text: String,
     pub progress_fraction: f32,
+    pub transfer_cancel: Option<TransferCancelToken>,
     pub drag_local: Option<Vec<LocalFileItem>>,
     pub drag_remote: Option<Vec<RemoteFileEntry>>,
     pub events_tx: mpsc::UnboundedSender<ScpUiEvent>,
@@ -211,6 +212,7 @@ impl FrostSshApp {
                 status_text: "Ready.".to_string(),
                 detail_text: String::new(),
                 progress_fraction: 0.0,
+                transfer_cancel: None,
                 drag_local: None,
                 drag_remote: None,
                 events_tx: scp_tx,
@@ -592,12 +594,22 @@ impl FrostSshApp {
         });
     }
 
+    pub fn scp_cancel_transfer(&mut self) {
+        if let Some(ref cancel) = self.scp.transfer_cancel {
+            cancel.cancel();
+            self.scp.status_text = "Cancelling transfer...".to_string();
+        }
+    }
+
     pub fn scp_upload_items(&mut self, items: Vec<LocalFileItem>) {
         if !self.scp.connected || self.scp.busy || items.is_empty() {
             return;
         }
+        let cancel_tok = TransferCancelToken::new();
         self.scp.busy = true;
         self.scp.progress_fraction = 0.0;
+        self.scp.detail_text.clear();
+        self.scp.transfer_cancel = Some(cancel_tok.clone());
         let proto = self.scp.protocol;
         let remote_dir = self.scp.remote_dir.clone();
         let service = self.scp.service.clone();
@@ -617,11 +629,23 @@ impl FrostSshApp {
             let mut result = Ok(());
             for item in items {
                 let r = if item.is_directory {
-                    svc.upload_directory(&item.full_path, &remote_dir, proto, &mut cb)
-                        .await
+                    svc.upload_directory(
+                        &item.full_path,
+                        &remote_dir,
+                        proto,
+                        Some(&cancel_tok),
+                        &mut cb,
+                    )
+                    .await
                 } else {
-                    svc.upload_file(&item.full_path, &remote_dir, proto, &mut cb)
-                        .await
+                    svc.upload_file(
+                        &item.full_path,
+                        &remote_dir,
+                        proto,
+                        Some(&cancel_tok),
+                        &mut cb,
+                    )
+                    .await
                 };
                 if let Err(err) = r {
                     result = Err(err);
@@ -629,6 +653,7 @@ impl FrostSshApp {
                 }
             }
 
+            let still_connected = svc.is_connected();
             match result {
                 Ok(()) => {
                     let _ = tx.send(ScpUiEvent::TransferDone {
@@ -640,7 +665,17 @@ impl FrostSshApp {
                         refresh_remote: true,
                     });
                 }
+                Err(_) if cancel_tok.is_cancelled() => {
+                    let _ = tx.send(ScpUiEvent::TransferDone {
+                        status: "Upload cancelled.".to_string(),
+                        refresh_local: false,
+                        refresh_remote: still_connected,
+                    });
+                }
                 Err(err) => {
+                    if !still_connected {
+                        let _ = tx.send(ScpUiEvent::Disconnected);
+                    }
                     let _ = tx.send(ScpUiEvent::Error {
                         title: "Upload Failed".to_string(),
                         message: format!("{err:#}"),
@@ -657,8 +692,11 @@ impl FrostSshApp {
         if !self.scp.connected || self.scp.busy || items.is_empty() {
             return;
         }
+        let cancel_tok = TransferCancelToken::new();
         self.scp.busy = true;
         self.scp.progress_fraction = 0.0;
+        self.scp.detail_text.clear();
+        self.scp.transfer_cancel = Some(cancel_tok.clone());
         let proto = self.scp.protocol;
         let local_dir = self.scp.local_dir.clone();
         let service = self.scp.service.clone();
@@ -678,10 +716,23 @@ impl FrostSshApp {
             let mut result = Ok(());
             for item in items {
                 let r = if item.is_directory {
-                    svc.download_directory(&item, &local_dir, proto, &mut cb)
-                        .await
+                    svc.download_directory(
+                        &item,
+                        &local_dir,
+                        proto,
+                        Some(&cancel_tok),
+                        &mut cb,
+                    )
+                    .await
                 } else {
-                    svc.download_file(&item, &local_dir, proto, &mut cb).await
+                    svc.download_file(
+                        &item,
+                        &local_dir,
+                        proto,
+                        Some(&cancel_tok),
+                        &mut cb,
+                    )
+                    .await
                 };
                 if let Err(err) = r {
                     result = Err(err);
@@ -689,6 +740,7 @@ impl FrostSshApp {
                 }
             }
 
+            let still_connected = svc.is_connected();
             match result {
                 Ok(()) => {
                     let _ = tx.send(ScpUiEvent::TransferDone {
@@ -701,7 +753,17 @@ impl FrostSshApp {
                         refresh_remote: false,
                     });
                 }
+                Err(_) if cancel_tok.is_cancelled() => {
+                    let _ = tx.send(ScpUiEvent::TransferDone {
+                        status: "Download cancelled.".to_string(),
+                        refresh_local: true,
+                        refresh_remote: false,
+                    });
+                }
                 Err(err) => {
+                    if !still_connected {
+                        let _ = tx.send(ScpUiEvent::Disconnected);
+                    }
                     let _ = tx.send(ScpUiEvent::Error {
                         title: "Download Failed".to_string(),
                         message: format!("{err:#}"),
@@ -919,6 +981,7 @@ impl FrostSshApp {
                     self.scp.status_text = "Disconnected.".to_string();
                     self.scp.detail_text.clear();
                     self.scp.progress_fraction = 0.0;
+                    self.scp.transfer_cancel = None;
                 }
                 ScpUiEvent::RemoteListed {
                     remote_dir,
@@ -949,8 +1012,11 @@ impl FrostSshApp {
                     refresh_remote,
                 } => {
                     self.scp.busy = false;
+                    self.scp.transfer_cancel = None;
                     self.scp.status_text = status;
-                    self.scp.progress_fraction = 1.0;
+                    if !self.scp.status_text.contains("cancelled") {
+                        self.scp.progress_fraction = 1.0;
+                    }
                     if refresh_local {
                         refresh_local_after = true;
                     }
@@ -970,6 +1036,7 @@ impl FrostSshApp {
                 }
                 ScpUiEvent::Error { title, message } => {
                     self.scp.busy = false;
+                    self.scp.transfer_cancel = None;
                     self.scp.status_text = format!("Error: {message}");
                     self.show_message(&title, &message);
                 }
@@ -1005,13 +1072,19 @@ impl FrostSshApp {
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                    .min_width(360.0)
+                    .min_width(400.0)
+                    .max_width(580.0)
                     .show(ctx, |ui| {
-                        ui.label(body.as_str());
+                        ui.add(egui::Label::new(body.as_str()).wrap());
                         ui.add_space(10.0);
-                        if ui.button("OK").clicked() {
-                            keep_open = false;
-                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("OK").clicked() {
+                                keep_open = false;
+                            }
+                            if ui.button("Copy").clicked() {
+                                copy_to_clipboard(body.as_str());
+                            }
+                        });
                     });
             }
 

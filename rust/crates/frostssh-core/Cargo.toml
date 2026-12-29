@@ -17,6 +17,7 @@ zeroize.workspace = true
 regex.workspace = true
 rand.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 dirs.workspace = true
 russh.workspace = true
 russh-sftp.workspace = true

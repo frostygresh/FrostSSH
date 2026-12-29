@@ -1241,6 +1241,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
 
         // --- Bottom Transfer Status & Progress Bar Card ---
         ui.add_space(10.0);
+        let mut cancel_transfer_clicked = false;
         fluent_card(ui, 10, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -1250,6 +1251,28 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                         .color(t.text_primary),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if app.scp.transfer_cancel.is_some() {
+                        let already_cancelling = app
+                            .scp
+                            .transfer_cancel
+                            .as_ref()
+                            .is_some_and(frostssh_core::TransferCancelToken::is_cancelled);
+                        if standard_button_enabled(
+                            ui,
+                            !already_cancelling,
+                            None,
+                            if already_cancelling {
+                                "Cancelling..."
+                            } else {
+                                "Cancel"
+                            },
+                        )
+                        .clicked()
+                        {
+                            cancel_transfer_clicked = true;
+                        }
+                        ui.add_space(8.0);
+                    }
                     ui.label(
                         RichText::new(&app.scp.detail_text)
                             .size(12.0)
@@ -1264,6 +1287,10 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                     .desired_height(5.0),
             );
         });
+
+        if cancel_transfer_clicked {
+            app.scp_cancel_transfer();
+        }
 
         // Apply deferred actions
         if let Some(path) = local_nav_to {

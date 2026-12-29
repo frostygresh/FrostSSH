@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use russh::client::{self, AuthResult, Handle, KeyboardInteractiveAuthResponse};
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, decode_secret_key};
+use russh::client::{
+    self, AuthResult, ChannelOpenHandle, DisconnectReason, Handle, KeyboardInteractiveAuthResponse,
+};
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key};
 use russh::{Channel, client::Msg};
 use tokio::net::TcpStream;
 use tokio::sync::RwLock;
@@ -47,6 +49,7 @@ pub struct RemoteForwardTarget {
 }
 
 pub type RemoteForwardMap = Arc<RwLock<HashMap<u32, RemoteForwardTarget>>>;
+pub type DisconnectReasonSlot = Arc<StdMutex<Option<String>>>;
 
 /// `russh::client::Handler` implementing TOFU host key verification against [`VaultService`]
 /// and handling incoming remote port-forwarding channels (`forwarded-tcpip`).
@@ -56,6 +59,7 @@ pub struct FrostSshHandler {
     vault: Arc<VaultService>,
     approval_callback: Option<HostKeyApprovalCallback>,
     remote_forwards: RemoteForwardMap,
+    disconnect_reason: DisconnectReasonSlot,
 }
 
 impl FrostSshHandler {
@@ -65,6 +69,7 @@ impl FrostSshHandler {
         vault: Arc<VaultService>,
         approval_callback: Option<HostKeyApprovalCallback>,
         remote_forwards: RemoteForwardMap,
+        disconnect_reason: DisconnectReasonSlot,
     ) -> Self {
         Self {
             hostname,
@@ -72,6 +77,7 @@ impl FrostSshHandler {
             vault,
             approval_callback,
             remote_forwards,
+            disconnect_reason,
         }
     }
 }
@@ -81,10 +87,11 @@ impl client::Handler for FrostSshHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let fingerprint = server_public_key.fingerprint(HashAlg::Sha256).to_string();
-        let algorithm = server_public_key.algorithm().as_str().to_string();
+        let pubkey = server_public_key.public_key();
+        let fingerprint = pubkey.fingerprint(HashAlg::Sha256).to_string();
+        let algorithm = pubkey.algorithm().as_str().to_string();
         let settings = self.vault.get_settings();
         let known = self.vault.find_known_host(&self.hostname, self.port);
 
@@ -130,6 +137,7 @@ impl client::Handler for FrostSshHandler {
         connected_port: u32,
         originator_address: &str,
         originator_port: u32,
+        reply: ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         let target = {
@@ -138,8 +146,13 @@ impl client::Handler for FrostSshHandler {
         };
 
         let Some(target) = target else {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
             return Ok(());
         };
+
+        reply.accept().await;
 
         if let Some(ref tx) = target.log_tx {
             let _ = tx.send(format!(
@@ -167,6 +180,26 @@ impl client::Handler for FrostSshHandler {
         });
 
         Ok(())
+    }
+
+    async fn disconnected(
+        &mut self,
+        reason: DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        let formatted = match &reason {
+            DisconnectReason::ReceivedDisconnect(info) => format!(
+                "remote disconnect ({:?}): {}",
+                info.reason_code, info.message
+            ),
+            DisconnectReason::Error(err) => format!("transport error: {err:?}"),
+        };
+        if let Ok(mut slot) = self.disconnect_reason.lock() {
+            *slot = Some(formatted);
+        }
+        match reason {
+            DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            DisconnectReason::Error(e) => Err(e),
+        }
     }
 }
 
@@ -219,6 +252,27 @@ impl SshConnectionFactory {
         host_key_callback: Option<HostKeyApprovalCallback>,
         remote_forwards: Option<RemoteForwardMap>,
     ) -> Result<Handle<FrostSshHandler>> {
+        let slot = Arc::new(StdMutex::new(None));
+        self.connect_with_disconnect_reason(
+            host,
+            runtime_creds,
+            host_key_callback,
+            remote_forwards,
+            slot,
+        )
+        .await
+    }
+
+    /// Opens an authenticated `russh` session to `host`, populating `disconnect_reason`
+    /// if the transport later disconnects with an error or remote `SSH_MSG_DISCONNECT`.
+    pub async fn connect_with_disconnect_reason(
+        &self,
+        host: &HostProfile,
+        runtime_creds: Option<&RuntimeCredentials>,
+        host_key_callback: Option<HostKeyApprovalCallback>,
+        remote_forwards: Option<RemoteForwardMap>,
+        disconnect_reason: DisconnectReasonSlot,
+    ) -> Result<Handle<FrostSshHandler>> {
         let hostname = host.hostname.trim();
         if hostname.is_empty() {
             return Err(anyhow!("Hostname cannot be empty."));
@@ -240,6 +294,7 @@ impl SshConnectionFactory {
             self.vault.clone(),
             host_key_callback,
             forwards,
+            disconnect_reason,
         );
 
         let addr = (hostname, host.port);

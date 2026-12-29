@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.0.1",
+    [string]$Version = "1.0.2",
     [ValidateSet("x64", "arm64", "all")]
     [string]$Arch = "x64",
     [switch]$SkipCargoBuild
@@ -116,6 +116,17 @@ foreach ($t in $selectedTargets) {
             $arm64Check = if ($vsRoot) { Find-Arm64CrossLinkerSetup -VsRoot $vsRoot } else { $null }
             if (-not $arm64Check) {
                 throw "MSVC ARM64 CRT libraries (lib\arm64\msvcrt.lib) were not found. Open Visual Studio Installer -> Modify -> Individual components -> install 'MSVC C++ ARM64/ARM64EC build tools (Latest)', then re-run."
+            }
+            $clangDirs = @(
+                (Join-Path $vsRoot "VC\Tools\Llvm\x64\bin"),
+                (Join-Path $vsRoot "VC\Tools\Llvm\bin"),
+                "C:\Program Files\LLVM\bin"
+            ) | Where-Object { $_ -and (Test-Path (Join-Path $_ "clang.exe")) }
+            if ($clangDirs.Count -gt 0) {
+                $envLines += "set `"PATH=$($clangDirs[0]);%PATH%`""
+                Write-Host "Added Clang to PATH for ARM64 crypto assembly: $($clangDirs[0])"
+            } elseif (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+                throw "Clang (clang.exe) is required to cross-compile ring's ARM64 crypto assembly. Install 'C++ Clang Compiler for Windows' in Visual Studio Installer or run 'winget install LLVM.LLVM', then re-run."
             }
             if ($vcvarsArm64 -and (Test-Path $vcvarsArm64) -and (Test-Path (Join-Path $vsRoot "VC\Tools\MSVC\*\bin\Hostx64\arm64\link.exe"))) {
                 $vcvarsToUse = $vcvarsArm64
