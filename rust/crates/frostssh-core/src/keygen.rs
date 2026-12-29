@@ -1,3 +1,14 @@
+//! OpenSSH v1 key-pair generation, passphrase encryption, and private key import validation.
+//!
+//! # Key Format & Cryptography
+//!
+//! - Generated private keys use the standard OpenSSH v1 format (`-----BEGIN OPENSSH PRIVATE KEY-----`)
+//!   with Unix `LF` line endings so they can be exported directly to Linux/macOS/OpenSSH hosts.
+//! - When a passphrase is provided, `ssh_key::PrivateKey::encrypt` derives the symmetric key with
+//!   bcrypt KDF and encrypts the private key payload using AES-256-CTR.
+//! - Imported keys are validated through `russh::keys::decode_secret_key` to guarantee any key
+//!   accepted into the vault can actually authenticate in [`crate::ssh_client::SshConnectionFactory`].
+
 use anyhow::{Context, Result, anyhow};
 use rand::rngs::OsRng;
 use ssh_key::private::{EcdsaKeypair, Ed25519Keypair, KeypairData, RsaKeypair};
@@ -8,20 +19,30 @@ use crate::models::SshKeyAlgorithm;
 /// Result of generating a new OpenSSH key pair.
 #[derive(Debug, Clone)]
 pub struct GeneratedSshKeyPair {
+    /// Human-readable algorithm label (e.g., `"Ed25519"`, `"RSA 2048"`).
     pub algorithm_display: String,
+    /// Single-line OpenSSH public key suitable for `~/.ssh/authorized_keys`.
     pub public_key_open_ssh: String,
+    /// OpenSSH v1 PEM-armored private key (passphrase-encrypted if `has_passphrase` is `true`).
     pub private_key_open_ssh: String,
+    /// Unpadded Base64 SHA-256 public key fingerprint (`SHA256:...`).
     pub fingerprint_sha256: String,
+    /// Trimmed comment embedded in both the public and private key envelopes.
     pub comment: String,
+    /// Whether the private key PEM is encrypted with a passphrase.
     pub has_passphrase: bool,
 }
 
-/// Metadata extracted by validating an imported OpenSSH/PEM/PKCS8/PPK private key.
+/// Metadata extracted by validating an imported OpenSSH, PEM, PKCS#8, or PuTTY PPK private key.
 #[derive(Debug, Clone)]
 pub struct ImportedSshKeyInfo {
+    /// Human-readable algorithm label derived from the decoded public key.
     pub algorithm_display: String,
+    /// Single-line OpenSSH public key derived from the imported private key.
     pub public_key_open_ssh: String,
+    /// Unpadded Base64 SHA-256 public key fingerprint (`SHA256:...`).
     pub fingerprint_sha256: String,
+    /// Whether a non-empty passphrase was supplied to unlock the imported key.
     pub has_passphrase: bool,
 }
 
@@ -31,11 +52,18 @@ pub struct ImportedSshKeyInfo {
 pub struct SshKeyGeneratorService;
 
 impl SshKeyGeneratorService {
+    /// Creates a new [`SshKeyGeneratorService`] instance.
     pub fn new() -> Self {
         Self
     }
 
     /// Generates a new OpenSSH v1 key pair using `algorithm`, optionally encrypted with `passphrase`.
+    ///
+    /// Empty passphrases (`Some("")`) are treated as unencrypted (`None`).
+    ///
+    /// # Errors
+    /// Returns an error if cryptographic key generation, bcrypt/AES-256-CTR passphrase encryption,
+    /// or OpenSSH PEM serialization fails.
     pub fn generate(
         &self,
         algorithm: SshKeyAlgorithm,
@@ -71,6 +99,7 @@ impl SshKeyGeneratorService {
         let mut private_key =
             PrivateKey::new(keypair_data, comment_clean.clone()).context("Failed to construct OpenSSH private key")?;
 
+        // Derive the public key and SHA-256 fingerprint before encrypting the private key payload.
         let public_key_open_ssh = private_key
             .public_key()
             .to_openssh()
@@ -80,6 +109,7 @@ impl SshKeyGeneratorService {
             .fingerprint(HashAlg::Sha256)
             .to_string();
 
+        // When a non-empty passphrase is supplied, apply OpenSSH bcrypt KDF + AES-256-CTR encryption.
         let has_passphrase = if let Some(pass) = clean_passphrase {
             private_key = private_key
                 .encrypt(&mut rng, pass)
@@ -89,6 +119,7 @@ impl SshKeyGeneratorService {
             false
         };
 
+        // Always emit LF line endings for universal compatibility with OpenSSH tools on Unix and Windows.
         let private_key_open_ssh = private_key
             .to_openssh(LineEnding::LF)
             .context("Failed to encode OpenSSH private key PEM")?
@@ -106,6 +137,10 @@ impl SshKeyGeneratorService {
 
     /// Parses an existing OpenSSH, PEM, PKCS#8, or PuTTY PPK private key via `russh` to validate it
     /// and derive its public key and SHA-256 fingerprint.
+    ///
+    /// # Errors
+    /// Returns an error if `private_key_text` is blank, malformed, encrypted with a missing or
+    /// incorrect passphrase, or uses an unsupported key format.
     pub fn inspect_and_validate_private_key(
         &self,
         private_key_text: &str,
@@ -158,6 +193,7 @@ impl SshKeyGeneratorService {
         format!("SHA256:{}", STANDARD_NO_PAD.encode(digest))
     }
 
+    /// Parses an OpenSSH key-type identifier string (e.g., `"ssh-ed25519"`) into an [`Algorithm`].
     pub fn algorithm_from_openssh_type(key_type: &str) -> Option<Algorithm> {
         Algorithm::new(key_type).ok()
     }

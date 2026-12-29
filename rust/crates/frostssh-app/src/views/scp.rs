@@ -1,3 +1,15 @@
+//! Dual-pane SCP / SFTP File Transfer page view (`ScpPage.xaml` WinUI 3 counterpart).
+//!
+//! Renders a three-part layout:
+//! 1. A top connection toolbar for selecting a saved SSH host, choosing the
+//!    transfer engine (`SCP` or `SFTP`), and connecting/disconnecting.
+//! 2. A fixed-width three-column dual-pane workspace (`Local Computer` pane,
+//!    center `Upload` / `Download` action column, and `Remote Server` pane)
+//!    supporting Ctrl multi-select, double-click navigation, right-click
+//!    context menus, bidirectional in-app drag-and-drop, and external Windows
+//!    Explorer file drops.
+//! 3. A bottom status and progress bar card with live transfer cancellation.
+
 use std::path::PathBuf;
 
 use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2};
@@ -16,12 +28,19 @@ use crate::ui_kit::{
     icon_text, icons, labeled_field, page_frame, page_header, standard_button_enabled, status_dot,
 };
 
+/// Renders the dual-pane SCP / SFTP File Transfer page.
+///
+/// Both file panes use pre-calculated fixed dimensions and explicit inner widths
+/// so long filenames or scrollbars never expand a pane into its sibling column.
+/// File navigation, modal launches, and transfer requests are collected as
+/// deferred actions and applied after the UI layout completes.
 pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
     let t = FluentTokens::for_ui(ui);
     let hosts = app.vault.get_hosts();
     let settings = app.vault.get_settings();
 
-    // Sync default local directory if changed in Settings and unchanged in UI
+    // Sync default local directory if changed in Settings and the user has not
+    // manually navigated away from the previously applied default directory.
     let current_default =
         resolve_default_local_directory(settings.default_local_scp_directory.as_deref());
     if current_default != app.scp.applied_default_local_dir {
@@ -32,6 +51,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
         }
     }
 
+    // Auto-select the first saved host on initial visit and mirror its preferred protocol.
     if app.scp.selected_host_id.is_none() && !hosts.is_empty() {
         app.scp.selected_host_id = Some(hosts[0].id);
         app.scp.protocol = hosts[0].preferred_transfer_protocol;
@@ -139,7 +159,9 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
 
         ui.add_space(10.0);
 
-        // Handle external OS files dragged from Windows Explorer
+        // --- OS File Drop Handling ---
+        // Handle external OS files/folders dragged from Windows Explorer directly onto
+        // the window and immediately enqueue an upload when connected and idle.
         let dropped_files: Vec<PathBuf> = ui.ctx().input(|i| {
             i.raw
                 .dropped_files
@@ -173,7 +195,11 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
             }
         }
 
-        // Exact WinUI 3 3-column geometry: [Local Pane] [Center Upload/Download] [Remote Pane]
+        // --- Fixed-Width 3-Column Dual-Pane Geometry ---
+        // Exact WinUI 3 3-column geometry: [Local Pane] [Center Upload/Download] [Remote Pane].
+        // Pre-computing `pane_w`, `pane_h`, and `inner_w` and locking each pane with
+        // `set_min_size`/`set_max_size` prevents egui's horizontal auto-sizing from letting
+        // long file names or ScrollArea content expand one pane and overlap the center column.
         let total_w = ui.available_width();
         let center_w = 104.0_f32;
         let gap = 10.0_f32;
@@ -182,6 +208,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
         let pane_h = (ui.available_height() - bottom_bar_reserve).floor().max(200.0);
         let inner_w = (pane_w - 20.0).max(200.0);
 
+        // Deferred navigation, transfer, and modal actions collected across both panes.
         let mut local_nav_to: Option<PathBuf> = None;
         let mut remote_nav_to: Option<String> = None;
         let mut upload_now: Option<Vec<LocalFileItem>> = None;
@@ -190,6 +217,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
         let mut local_refresh = false;
         let mut remote_refresh = false;
 
+        // Pointer state + outer pane bounding rects used below for drag-and-drop hit-testing.
         let pointer_released = ui.input(|i| i.pointer.any_released());
         let pointer_pos = ui.input(|i| i.pointer.interact_pos());
 
@@ -197,6 +225,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
         let mut remote_pane_rect = egui::Rect::NOTHING;
 
         ui.horizontal_top(|ui| {
+            // Zero horizontal item spacing so only our explicit `gap` spacers separate columns.
             ui.spacing_mut().item_spacing.x = 0.0;
 
             // --- LEFT PANE: LOCAL COMPUTER ---
@@ -339,11 +368,13 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                             ui.add_space(4.0);
                             ui.separator();
 
+                            // Reserve 14 px for the vertical scrollbar so headers and rows align cleanly.
+                            // `name_col_w` is shared by the left-justified header and truncated row cells.
                             let row_w = (inner_w - 14.0).max(150.0);
                             let size_col_w = 70.0_f32;
                             let name_col_w = (row_w - size_col_w - 8.0).max(70.0);
 
-                            // Column headers
+                            // Column headers (left-justified Name, right-justified Size)
                             ui.allocate_ui_with_layout(
                                 Vec2::new(row_w, 18.0),
                                 Layout::left_to_right(Align::Center),
@@ -385,6 +416,8 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                         let is_sel =
                                             app.scp.selected_local.contains(&item.full_path);
 
+                                        // Allocate the entire row as a single click+drag hitbox, then paint
+                                        // selection/hover background behind a child Ui constrained to `row_rect`.
                                         let (row_rect, resp) = ui.allocate_exact_size(
                                             Vec2::new(row_w, 24.0),
                                             Sense::click_and_drag(),
@@ -427,6 +460,8 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                                 .size(13.0)
                                                 .color(t.text_primary)
                                         };
+                                        // Left-justified name cell clamped to `name_col_w` (minus icon+gap)
+                                        // so long filenames truncate cleanly instead of colliding with Size.
                                         child_ui.allocate_ui_with_layout(
                                             Vec2::new((name_col_w - 28.0).max(40.0), 20.0),
                                             Layout::left_to_right(Align::Center),
@@ -477,6 +512,8 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                             local_nav_to = Some(item.full_path.clone());
                                         }
 
+                                        // Start an in-app drag of all selected local items (auto-selecting
+                                        // the dragged row if it was not already part of the selection).
                                         if resp.drag_started()
                                             && app.scp.connected
                                             && !app.scp.busy
@@ -611,6 +648,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                 |ui| {
                     ui.set_min_size(Vec2::new(center_w, pane_h));
                     ui.set_max_size(Vec2::new(center_w, pane_h));
+                    // Vertically center the two stacked transfer buttons within `pane_h`.
                     ui.add_space((pane_h * 0.5 - 38.0).max(20.0));
 
                     let can_transfer = app.scp.connected && !app.scp.busy;
@@ -856,13 +894,15 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                     );
                                 });
                             } else {
+                                // Match the local pane's fixed-width column budget, adding an 80 px
+                                // right-justified Permissions column alongside Size.
                                 let row_w = (inner_w - 14.0).max(150.0);
                                 let perms_col_w = 80.0_f32;
                                 let size_col_w = 64.0_f32;
                                 let name_col_w =
                                     (row_w - perms_col_w - size_col_w - 14.0).max(60.0);
 
-                                // Column headers
+                                // Column headers (left-justified Name; right-justified Size & Perms)
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(row_w, 18.0),
                                     Layout::left_to_right(Align::Center),
@@ -965,6 +1005,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                             };
                                             child_ui.label(icon_text(glyph, 14.0, icon_color));
 
+                                            // Left-justified truncated name cell aligned with the Name header.
                                             child_ui.allocate_ui_with_layout(
                                                 Vec2::new((name_col_w - 28.0).max(40.0), 20.0),
                                                 Layout::left_to_right(Align::Center),
@@ -1178,7 +1219,9 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
             remote_pane_rect = remote_outer.response.rect;
         });
 
-        // Visual drag feedback
+        // --- Cross-Pane Drag-and-Drop Visual Feedback & Drop Hit-Testing ---
+        // Paint a floating label on the Tooltip layer while dragging and check whether
+        // the pointer was released inside the opposite pane's captured bounding rect.
         if let Some(ref dragged) = app.scp.drag_local {
             if let Some(pos) = pointer_pos {
                 let text = format!(
@@ -1319,6 +1362,10 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
     });
 }
 
+/// Enumerates existing Windows drive roots (`A:\` through `Z:\`) for the local
+/// pane's drive selector combo box.
+///
+/// Returns an empty vector on non-Windows targets where drive letters do not exist.
 fn list_windows_drives() -> Vec<String> {
     #[cfg(windows)]
     {

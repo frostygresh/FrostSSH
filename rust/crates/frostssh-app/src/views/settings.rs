@@ -1,3 +1,19 @@
+//! Settings page view (`SettingsPage.xaml` WinUI 3 counterpart).
+//!
+//! Organizes application preferences into three centered Fluent cards:
+//! 1. **Terminal Emulation & Appearance** — default `TERM`, color theme,
+//!    monospace font family (hot-reloaded live via `configure_terminal_fonts`),
+//!    font size, cursor style, scrollback depth, and cursor blinking.
+//! 2. **Connections & App Preferences** — default SCP/SFTP transfer engine,
+//!    keep-alive interval, application theme (applied live via `apply_app_theme`),
+//!    default local SCP directory with native folder picker, and TOFU host key
+//!    verification toggle.
+//! 3. **Known SSH Hosts** — pinned SHA-256 server fingerprints with per-host
+//!    deletion and confirmation-gated `Clear All`.
+//!
+//! Any edit marks a frame-local `changed` flag and persists the updated
+//! settings struct back to the encrypted vault at the end of the frame.
+
 use egui::{Align, Layout, RichText};
 use frostssh_core::{TerminalCursorStyle, TerminalTypeCatalog, TransferProtocol};
 
@@ -9,8 +25,11 @@ use crate::ui_kit::{
     standard_button_enabled, toggle_switch,
 };
 
+/// Renders the Settings page, applying live font and theme previews immediately
+/// to `ctx` and persisting modified settings to the vault on change.
 pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let t = FluentTokens::for_ui(ui);
+    // Work on a local snapshot and write back once at the end of the frame if `changed` is set.
     let mut settings = app.vault.get_settings();
     let mut changed = false;
 
@@ -19,6 +38,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui, ctx: &egui::Context) {
             .id_salt("settings_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // Constrain settings cards to a 780 px Fluent reading column.
                 let card_w = ui.available_width().min(780.0);
                 ui.set_max_width(card_w);
 
@@ -76,6 +96,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui, ctx: &egui::Context) {
 
                     ui.add_space(10.0);
 
+                    // Two equal-width columns (accounting for 14 px horizontal spacing).
                     let half_w = ((inner_w - 14.0) * 0.5).floor();
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 14.0;
@@ -110,6 +131,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                             .clicked()
                                         {
                                             settings.font_family = (*f).to_string();
+                                            // Hot-reload the egui monospace font stack immediately for live preview.
                                             configure_terminal_fonts(ctx, f);
                                             changed = true;
                                         }
@@ -120,6 +142,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui, ctx: &egui::Context) {
 
                     ui.add_space(10.0);
 
+                    // Three equal-width columns (accounting for 2 * 14 px gaps).
                     let third_w = ((inner_w - 28.0) / 3.0).floor();
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 14.0;
@@ -251,6 +274,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                             .clicked()
                                         {
                                             settings.app_theme = theme_opt.to_string();
+                                            // Switch egui visuals immediately so the theme change previews live.
                                             apply_app_theme(ctx, theme_opt);
                                             changed = true;
                                         }
@@ -274,6 +298,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 let home_hint = dirs::home_dir()
                                     .map(|p| format!("Default: {}", p.display()))
                                     .unwrap_or_else(|| "User Home".to_string());
+                                // Reserve 170 px on the right for the Browse... and Reset buttons.
                                 let box_w = (inner_w - 170.0).max(160.0);
                                 if ui
                                     .add_sized(
@@ -409,6 +434,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     }
                 });
 
+                // Apply deferred single-entry removal after iterating `known_hosts`.
                 if let Some(key) = remove_key {
                     let _ = app.vault.remove_known_host(&key);
                 }
@@ -417,6 +443,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui, ctx: &egui::Context) {
             });
     });
 
+    // Persist modified settings to the encrypted vault once per frame.
     if changed {
         let updated = settings.clone();
         let _ = app.vault.update_settings(|s| *s = updated);

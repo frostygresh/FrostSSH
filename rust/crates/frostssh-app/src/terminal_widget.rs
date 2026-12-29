@@ -1,15 +1,39 @@
+//! Pure-Rust interactive VT100/ANSI/TrueColor terminal emulator widget for `egui`.
+//!
+//! Architecture overview:
+//! 1. **Streaming ANSI normalization (`AnsiNormalizer`)**: Preprocesses incoming SSH PTY
+//!    byte chunks across arbitrary packet boundaries, translating modern XTerm/ECMA-48
+//!    CSI sequences not supported by `vt100` 0.15 (notably `HVP`, `REP`, `CNL`/`CPL`,
+//!    `HPR`/`VPR`, `HPA`, `SCOSC`/`SCORC`, and ISO colon-separated SGR used heavily by
+//!    `btop`, `htop`, and `tmux`) and intercepting `DSR`/`DA1` queries so responses can
+//!    be written back to the remote host immediately.
+//! 2. **Screen emulation ([`TerminalEmulatorWidget`])**: Wraps `vt100::Parser` with
+//!    scrollback tracking, rectangular/line cell selection, dynamic PTY grid resizing,
+//!    and keyboard/mouse/clipboard event capture returned via [`TerminalWidgetOutput`].
+//! 3. **Vector glyph painting (`paint_special_glyph`)**: Draws Unicode Braille dot
+//!    matrices (`U+2800..=U+28FF`), Block Elements (`U+2580..=U+259F`), and Box Drawing
+//!    lines (`U+2500..=U+257F`) directly as pixel-aligned vector geometry so TUI graphs
+//!    and borders stay crisp without font-metric seams.
+//! 4. **Key encoding (`encode_key`)**: Translates `egui::Key` + `Modifiers` into
+//!    standard VT100/XTerm escape sequences, respecting DECCKM application-cursor mode.
+
 use egui::{Color32, Event, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Vec2};
 use frostssh_core::TerminalCursorStyle;
 
 use crate::theme::TerminalPalette;
 
-/// Actions emitted by the terminal widget to its owning tab.
+/// Actions emitted by the terminal widget to its owning tab during a single UI frame.
 #[derive(Debug, Default)]
 pub struct TerminalWidgetOutput {
+    /// Raw encoded keystrokes, pasted text, or escape sequences to forward to the SSH PTY.
     pub input_bytes: Vec<u8>,
+    /// Present when the widget viewport changed cell grid dimensions `(cols, rows)`.
     pub resized: Option<(u16, u16)>,
+    /// Selected text requested to be copied to the OS clipboard (via `Ctrl+Shift+C` or right-click).
     pub copy_text: Option<String>,
+    /// Set to `true` when the user triggers paste (`Ctrl+Shift+V` or right-click without selection).
     pub request_paste: bool,
+    /// Relative zoom step requested via `Ctrl++` / `Ctrl+-` (`+1` or `-1` per keypress).
     pub font_size_delta: i16,
 }
 
@@ -19,27 +43,41 @@ pub struct TerminalWidgetOutput {
 /// into equivalent `vt100`-supported sequences, while preserving split escape sequences
 /// across SSH packet boundaries.
 struct AnsiNormalizer {
+    /// Current byte-level parser state carried across incoming SSH chunks.
     state: NormState,
+    /// Parameter bytes accumulated after `ESC [` until the final byte (`0x40..=0x7E`).
     csi_buf: Vec<u8>,
+    /// Partial multi-byte UTF-8 sequence buffer used to decode `last_char` for `REP`.
     utf8_buf: Vec<u8>,
+    /// Expected total byte length (`2..=4`) of the in-progress UTF-8 scalar, or `0` if idle.
     utf8_expected: usize,
+    /// Most recently printed printable Unicode scalar, repeated by `CSI n b` (`REP`).
     last_char: Option<char>,
 }
 
+/// Byte-level state machine for [`AnsiNormalizer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NormState {
+    /// Outside any escape sequence; bytes pass through verbatim while tracking `last_char`.
     Normal,
+    /// Saw `0x1B` (`ESC`) and waiting for the introducer byte (e.g. `[` for CSI or `E` for NEL).
     Esc,
+    /// Inside a CSI sequence (`ESC [`), accumulating parameter/intermediate bytes until final byte.
     Csi,
 }
 
+/// Output actions produced by [`AnsiNormalizer::feed`] in strict stream order.
 enum NormAction {
+    /// Normalized byte chunk ready to feed into `vt100::Parser::process`.
     Emit(Vec<u8>),
+    /// Remote requested `DSR` (`CSI 6 n`); flush prior bytes first so cursor coords are accurate.
     QueryCursorPosition,
+    /// Remote requested `DA1` (`CSI c` / `CSI 0 c`); reply with VT220/ANSI device attributes.
     QueryDeviceAttributes,
 }
 
 impl AnsiNormalizer {
+    /// Creates a fresh streaming normalizer in [`NormState::Normal`].
     fn new() -> Self {
         Self {
             state: NormState::Normal,
@@ -50,6 +88,7 @@ impl AnsiNormalizer {
         }
     }
 
+    /// Resets all in-flight escape/UTF-8 buffers (called when the terminal screen is cleared).
     fn reset(&mut self) {
         self.state = NormState::Normal;
         self.csi_buf.clear();
@@ -59,6 +98,9 @@ impl AnsiNormalizer {
     }
 
     /// Processes an incoming byte chunk into normalized output segments and optional terminal queries.
+    ///
+    /// Terminal queries (`DSR` / `DA1`) flush buffered bytes before emitting the query
+    /// action so `vt100` updates its cursor state prior to generating the reply.
     fn feed(&mut self, input: &[u8]) -> Vec<NormAction> {
         let mut actions: Vec<NormAction> = Vec::new();
         let mut out = Vec::with_capacity(input.len());
@@ -129,7 +171,11 @@ impl AnsiNormalizer {
         actions
     }
 
+    /// Incrementally decodes printable ASCII and multi-byte UTF-8 scalars from the byte
+    /// stream so `CSI n b` (`REP`) knows which character to repeat even for box-drawing
+    /// or Braille glyphs split across SSH packets.
     fn track_last_char(&mut self, b: u8) {
+        // Control bytes (`C0` and `DEL`) are non-printable and abort any partial UTF-8 sequence.
         if b < 0x20 || b == 0x7F {
             self.utf8_buf.clear();
             self.utf8_expected = 0;
@@ -141,6 +187,7 @@ impl AnsiNormalizer {
             self.last_char = Some(b as char);
             return;
         }
+        // UTF-8 leading byte bit patterns: 110xxxxx (2B), 1110xxxx (3B), 11110xxx (4B).
         if (b & 0xE0) == 0xC0 {
             self.utf8_buf.clear();
             self.utf8_buf.push(b);
@@ -154,6 +201,7 @@ impl AnsiNormalizer {
             self.utf8_buf.push(b);
             self.utf8_expected = 4;
         } else if (b & 0xC0) == 0x80 && self.utf8_expected > 0 {
+            // UTF-8 continuation byte (`10xxxxxx`).
             self.utf8_buf.push(b);
             if self.utf8_buf.len() == self.utf8_expected {
                 if let Ok(s) = std::str::from_utf8(&self.utf8_buf) {
@@ -168,6 +216,11 @@ impl AnsiNormalizer {
         }
     }
 
+    /// Translates a completed CSI sequence into `vt100`-compatible bytes or a query action.
+    ///
+    /// Sequences carrying private parameter prefixes (`?`, `>`, `<`, `=`) are forwarded
+    /// untouched so DEC private modes (e.g. alternate screen, DECCKM, cursor visibility)
+    /// reach `vt100` unmodified.
     fn handle_csi<F>(
         &self,
         params: &[u8],
@@ -279,6 +332,8 @@ impl AnsiNormalizer {
     }
 }
 
+/// Parses the first semicolon-delimited numeric CSI parameter, returning `default`
+/// when the parameter is omitted, non-numeric, or `0` (per ECMA-48 default-parameter rules).
 fn parse_first_param(params: &[u8], default: usize) -> usize {
     if params.is_empty() {
         return default;
@@ -291,6 +346,9 @@ fn parse_first_param(params: &[u8], default: usize) -> usize {
     }
 }
 
+/// Converts ITU T.416 / ISO-8613-6 colon-delimited SGR color subparameters
+/// (such as `38:2::r:g:b` or `48:5:idx`) into semicolon-delimited XTerm form
+/// (`38;2;r;g;b` / `48;5;idx`) understood by `vt100` 0.15.
 fn normalize_colon_sgr(params: &[u8]) -> Vec<u8> {
     let s = std::str::from_utf8(params).unwrap_or("");
     let mut parts: Vec<String> = Vec::new();
@@ -327,19 +385,29 @@ fn normalize_colon_sgr(params: &[u8]) -> Vec<u8> {
 /// Interactive pure-Rust VT100/ANSI/256-color/TrueColor terminal emulator widget backed by `vt100::Parser`
 /// plus `AnsiNormalizer` (HVP/REP/CNL/CPL/SCOSC/DSR/DA1) and pixel-perfect Braille/Block/Box rendering.
 pub struct TerminalEmulatorWidget {
+    /// Underlying VT100/ANSI screen state and scrollback ring buffer.
     parser: vt100::Parser,
+    /// Streaming preprocessor bridging modern CSI sequences to `vt100` 0.15.
     normalizer: AnsiNormalizer,
+    /// Current viewport width in character cells (clamped to `>= 20`).
     cols: u16,
+    /// Current viewport height in character cells (clamped to `>= 5`).
     rows: u16,
+    /// Maximum scrollback history lines retained by `parser`.
     scrollback_limit: usize,
+    /// Current upward scrollback offset in lines (`0` = live bottom view).
     scroll_offset: usize,
-    /// Selection endpoints in visible `(row, col)` coordinates.
+    /// Selection anchor in visible `(row, col)` coordinates.
     selection_start: Option<(u16, u16)>,
+    /// Selection active endpoint in visible `(row, col)` coordinates.
     selection_end: Option<(u16, u16)>,
+    /// Whether the user is actively dragging a primary-button selection.
     is_selecting: bool,
 }
 
 impl TerminalEmulatorWidget {
+    /// Creates a new terminal emulator sized to at least `20x5` cells with the
+    /// requested `scrollback_limit`.
     pub fn new(cols: u16, rows: u16, scrollback_limit: usize) -> Self {
         let safe_cols = cols.max(20);
         let safe_rows = rows.max(5);
@@ -356,16 +424,21 @@ impl TerminalEmulatorWidget {
         }
     }
 
+    /// Returns the current terminal width in character columns.
     pub fn cols(&self) -> u16 {
         self.cols
     }
 
+    /// Returns the current terminal height in character rows.
     pub fn rows(&self) -> u16 {
         self.rows
     }
 
     /// Feeds raw bytes received from the remote SSH PTY into the normalizer + VT100 parser.
-    /// Returns any terminal query responses (such as DSR cursor position or DA1) to send back to the remote host.
+    ///
+    /// Returns any terminal query responses (such as `DSR` cursor position `\x1b[r;cR` or
+    /// `DA1` primary device attributes `\x1b[?62;22c`) that the caller must write back to
+    /// the remote SSH channel.
     pub fn process_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
         if bytes.is_empty() {
             return Vec::new();
@@ -377,10 +450,12 @@ impl TerminalEmulatorWidget {
                     self.parser.process(&chunk);
                 }
                 NormAction::QueryCursorPosition => {
+                    // VT100 DSR cursor coordinates are 1-based (`row+1;col+1`).
                     let (r, c) = self.parser.screen().cursor_position();
                     replies.extend_from_slice(format!("\x1b[{};{}R", r + 1, c + 1).as_bytes());
                 }
                 NormAction::QueryDeviceAttributes => {
+                    // Advertise a VT220-class terminal (`62`) with ANSI color (`22`).
                     replies.extend_from_slice(b"\x1b[?62;22c");
                 }
             }
@@ -391,7 +466,7 @@ impl TerminalEmulatorWidget {
         replies
     }
 
-    /// Clears visible screen and scrollback buffer.
+    /// Clears the visible screen, scrollback buffer, normalizer state, and any active selection.
     pub fn clear(&mut self) {
         self.parser = vt100::Parser::new(self.rows, self.cols, self.scrollback_limit);
         self.normalizer.reset();
@@ -399,12 +474,15 @@ impl TerminalEmulatorWidget {
         self.clear_selection();
     }
 
+    /// Clears the active mouse text selection, if any.
     pub fn clear_selection(&mut self) {
         self.selection_start = None;
         self.selection_end = None;
         self.is_selecting = false;
     }
 
+    /// Extracts the currently selected text from the visible screen grid, trimming
+    /// trailing whitespace on each line and skipping wide-character continuation cells.
     pub fn selected_text(&self) -> Option<String> {
         let (start, end) = self.normalized_selection()?;
         let screen = self.parser.screen();
@@ -438,6 +516,8 @@ impl TerminalEmulatorWidget {
         if out.is_empty() { None } else { Some(out) }
     }
 
+    /// Orders selection endpoints so `start <= end` in row-major `(row, col)` order,
+    /// returning `None` when no non-empty drag selection exists.
     fn normalized_selection(&self) -> Option<((u16, u16), (u16, u16))> {
         let a = self.selection_start?;
         let b = self.selection_end?;
@@ -447,6 +527,7 @@ impl TerminalEmulatorWidget {
         if a <= b { Some((a, b)) } else { Some((b, a)) }
     }
 
+    /// Returns `true` if cell `(row, col)` lies within the normalized linear selection span.
     fn is_cell_selected(&self, row: u16, col: u16) -> bool {
         let Some((start, end)) = self.normalized_selection() else {
             return false;
@@ -456,6 +537,9 @@ impl TerminalEmulatorWidget {
     }
 
     /// Renders the terminal canvas and captures keyboard, mouse selection, scroll, and resize events.
+    ///
+    /// Pass `allow_input = false` while any blocking modal dialog is open so keystrokes
+    /// are not captured and forwarded to the remote shell behind the modal.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -556,6 +640,8 @@ impl TerminalEmulatorWidget {
 
         // Keyboard input capture when focused and no modal/text input holds focus
         if allow_input && has_focus {
+            // DECCKM (`?1h`) switches arrow keys from CSI (`\x1b[A`) to SS3 (`\x1bOA`)
+            // as expected by full-screen TUI apps like `vim`, `less`, and `htop`.
             let app_cursor = self.parser.screen().application_cursor();
             let events = ui.input(|i| i.events.clone());
             for ev in events {
@@ -755,6 +841,7 @@ impl TerminalEmulatorWidget {
         out
     }
 
+    /// Returns the viewport to the live bottom row when the user types or pastes while scrolled up.
     fn snap_to_bottom(&mut self) {
         if self.scroll_offset > 0 {
             self.scroll_offset = 0;
@@ -763,13 +850,18 @@ impl TerminalEmulatorWidget {
     }
 }
 
-/// Custom vector renderer for Braille (`U+2800..U+28FF`), Block Elements (`U+2580..U+259F`),
-/// and common Box Drawing (`U+2500..U+257F`) characters so TUI apps like `btop`, `htop`,
+/// Custom vector renderer for Braille (`U+2800..=U+28FF`), Block Elements (`U+2580..=U+259F`),
+/// and common Box Drawing (`U+2500..=U+257F`) characters so TUI apps like `btop`, `htop`,
 /// and `tmux` render pixel-aligned with zero missing glyphs or cell-boundary gaps.
+///
+/// Returns `true` if `ch` was painted via vector primitives, or `false` to fall back to
+/// regular monospace font rendering.
 fn paint_special_glyph(painter: &egui::Painter, rect: Rect, ch: char, fg: Color32) -> bool {
     let cp = ch as u32;
 
     // 1. Unicode Braille Patterns (U+2800..=U+28FF): 2x4 dot matrix
+    // Each cell is subdivided evenly into 2 columns x 4 rows; each active bit paints a
+    // centered 68%-scale rounded dot inside its subcell for high-resolution `btop` graphs.
     if (0x2800..=0x28FF).contains(&cp) {
         let bits = (cp - 0x2800) as u8;
         if bits == 0 {
@@ -812,6 +904,8 @@ fn paint_special_glyph(painter: &egui::Painter, rect: Rect, ch: char, fg: Color3
     }
 
     // 2. Unicode Block Elements (U+2580..=U+259F)
+    // Painted flush to cell bounds so stacked bar charts, meters, and progress bars join
+    // seamlessly without sub-pixel gaps between adjacent rows or columns.
     if (0x2580..=0x259F).contains(&cp) {
         let fill = |r: Rect, color: Color32| {
             painter.rect_filled(r, 0.0, color);
@@ -835,6 +929,7 @@ fn paint_special_glyph(painter: &egui::Painter, rect: Rect, ch: char, fg: Color3
                 fg,
             ),
             '▁'..='▇' => {
+                // Lower fractional blocks: U+2581 (1/8) through U+2587 (7/8) anchored to bottom.
                 let eighths = (cp - 0x2580) as f32;
                 let h = rect.height() * (eighths / 8.0);
                 fill(
@@ -843,7 +938,7 @@ fn paint_special_glyph(painter: &egui::Painter, rect: Rect, ch: char, fg: Color3
                 );
             }
             '▉'..='▏' => {
-                // ▉ = 7/8 .. ▏ = 1/8
+                // Left fractional blocks: U+2589 (7/8) down to U+258F (1/8) anchored to left.
                 let eighths = (0x2590 - cp) as f32;
                 let w = rect.width() * (eighths / 8.0);
                 fill(
@@ -878,6 +973,8 @@ fn paint_special_glyph(painter: &egui::Painter, rect: Rect, ch: char, fg: Color3
     }
 
     // 3. Common Box Drawing lines & corners (U+2500..=U+257F)
+    // Segments meet at exact cell edges (`left`, `right`, `top`, `bottom`) and `center`
+    // so horizontal/vertical borders and T-junctions connect continuously across cells.
     if (0x2500..=0x257F).contains(&cp) {
         let cx = rect.center().x;
         let cy = rect.center().y;
@@ -956,6 +1053,10 @@ fn paint_special_glyph(painter: &egui::Painter, rect: Rect, ch: char, fg: Color3
 
 /// Encodes non-text keyboard events (arrows, control keys, function keys, enter, backspace, etc.)
 /// into standard XTerm/VT100 escape sequences.
+///
+/// - `Ctrl+<letter>` maps to ASCII C0 control codes (`0x01..=0x1A`), plus `[`/`\`/`]`/`Space`.
+/// - `app_cursor` switches arrow keys between normal CSI (`\x1b[A..D`) and DECCKM SS3 (`\x1bOA..D`).
+/// - Holding `Alt` prepends `0x1B` (`ESC`) to the encoded non-control key sequence.
 fn encode_key(key: Key, mods: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     if mods.ctrl && !mods.alt {
         let ctrl_byte = match key {

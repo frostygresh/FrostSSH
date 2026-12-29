@@ -1,3 +1,24 @@
+//! Dual-engine SFTP and pure-Rust SCP file transfer and remote directory browsing service.
+//!
+//! # Protocol & Concurrency Design
+//!
+//! - **Dual Engine with Automatic Fallback**: [`ScpTransferService::connect`] probes the remote
+//!   `sftp` subsystem on a dedicated channel while keeping the underlying `russh` session open.
+//!   Servers without SFTP transparently fall back to POSIX shell commands (`LC_ALL=C ls -la`,
+//!   `mkdir -p`, `mv`, `rm`, `chmod`) and pure-Rust SCP (`scp -t` / `scp -f`).
+//! - **Background `ChannelReadHalf` Draining**: `russh` pushes `ChannelMsg::WindowAdjusted` into
+//!   each channel's bounded message queue during large uploads. If nobody drains `ChannelReadHalf`
+//!   continuously, the queue fills up and can stall SSH transport processing. The internal
+//!   `ScpChannelReader` spawns a dedicated background drainer that forwards payload bytes over an
+//!   unbounded channel while recording remote stderr, exit status, exit signals, window updates,
+//!   and early EOF/Close.
+//! - **Cancel-Safe SCP Sink Upload & Self-Healing Watchdog**: [`scp_upload_file`] uses partial
+//!   `writer.write(&buf[offset..n])` calls (which are cancel-safe inside `tokio::select!`) instead
+//!   of `write_all` so cancellation, remote SCP error packets, and a periodic `SCP_SELF_HEAL_WAIT`
+//!   watchdog can preempt a blocked write without losing stream alignment. If `russh`'s `ChannelTx`
+//!   ever misses a window wakeup (`writable_packet_size() > 0` while pending), dropping and
+//!   recreating the writer self-heals the upload.
+
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -22,12 +43,18 @@ use crate::ssh_client::{
     SshConnectionFactory,
 };
 
+/// Minimum interval between UI progress callback invocations (~25 updates/sec).
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(40);
+/// Watchdog tick while waiting for a single SCP chunk write; triggers liveness and writer self-heal checks.
 const SCP_SELF_HEAL_WAIT: Duration = Duration::from_secs(5);
+/// Maximum time allowed without byte or window-adjustment progress before aborting a stalled transfer.
 const TRANSFER_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Generous timeout for the final remote SCP ACK / SFTP flush while the remote filesystem commits buffers.
 const SCP_FINAL_ACK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Cooperative cancellation handle for in-flight SCP / SFTP transfers.
+///
+/// Cheaply cloneable; calling [`Self::cancel`] on any clone wakes all tasks awaiting [`Self::cancelled`].
 #[derive(Clone, Debug)]
 pub struct TransferCancelToken {
     tx: Arc<watch::Sender<bool>>,
@@ -41,6 +68,7 @@ impl Default for TransferCancelToken {
 }
 
 impl TransferCancelToken {
+    /// Creates a new uncancelled token.
     pub fn new() -> Self {
         let (tx, rx) = watch::channel(false);
         Self {
@@ -49,14 +77,19 @@ impl TransferCancelToken {
         }
     }
 
+    /// Triggers cancellation for all clones and waiters of this token.
     pub fn cancel(&self) {
         let _ = self.tx.send(true);
     }
 
+    /// Returns `true` if [`Self::cancel`] has been called.
     pub fn is_cancelled(&self) -> bool {
         *self.rx.borrow()
     }
 
+    /// Asynchronously resolves once this token has been cancelled (immediately if already cancelled).
+    ///
+    /// Cancel-safe for use inside `tokio::select!`.
     pub async fn cancelled(&self) {
         let mut rx = self.rx.clone();
         if *rx.borrow() {
@@ -70,6 +103,7 @@ impl TransferCancelToken {
     }
 }
 
+/// Resolves when `cancel` is triggered, or remains permanently pending when `cancel` is `None`.
 async fn wait_cancelled(cancel: Option<&TransferCancelToken>) {
     match cancel {
         Some(tok) => tok.cancelled().await,
@@ -92,6 +126,7 @@ pub struct ScpTransferService {
 }
 
 impl ScpTransferService {
+    /// Creates a disconnected file-transfer service backed by `factory`.
     pub fn new(factory: Arc<SshConnectionFactory>) -> Self {
         Self {
             factory,
@@ -104,28 +139,39 @@ impl ScpTransferService {
         }
     }
 
+    /// Returns the most recent SSH disconnect or transport error reason captured for the active session.
     pub fn last_disconnect_reason(&self) -> Option<String> {
         self.disconnect_reason.lock().ok().and_then(|g| g.clone())
     }
 
+    /// Returns `true` when an SSH handle is present and has not closed.
     pub fn is_connected(&self) -> bool {
         self.ssh_handle.as_ref().is_some_and(|h| !h.is_closed())
     }
 
+    /// Returns `true` when the remote server accepted the `sftp` subsystem during [`Self::connect`].
     pub fn is_sftp_available(&self) -> bool {
         self.sftp_available && self.sftp.is_some()
     }
 
+    /// Returns the [`HostProfile`] of the currently connected remote server, if any.
     pub fn connected_host(&self) -> Option<&HostProfile> {
         self.current_host.as_ref()
     }
 
+    /// Returns the last successfully listed remote directory path.
     pub fn current_remote_directory(&self) -> &str {
         &self.current_remote_directory
     }
 
     /// Connects to `host`, probing the SFTP subsystem while keeping the SSH session active
     /// for SCP transfers and `ls -la` fallback browsing.
+    ///
+    /// Returns the resolved initial remote working directory (canonicalized via SFTP `"."` or `pwd`).
+    ///
+    /// # Errors
+    /// Returns an error if the underlying SSH connection or authentication fails. SFTP subsystem
+    /// refusal is non-fatal and automatically degrades to SCP + shell-command browsing.
     pub async fn connect(
         &mut self,
         host: HostProfile,
@@ -182,6 +228,7 @@ impl ScpTransferService {
         Ok(self.current_remote_directory.clone())
     }
 
+    /// Gracefully closes the SFTP subsystem (if open) and disconnects the underlying SSH session.
     pub async fn disconnect(&mut self) {
         if let Some(sftp) = self.sftp.take() {
             let _ = sftp.close().await;
@@ -195,7 +242,11 @@ impl ScpTransferService {
         self.current_host = None;
     }
 
-    /// Lists entries in `path` and updates `current_remote_directory`.
+    /// Lists entries in `path` (sorted directories-first, case-insensitive) and updates
+    /// [`Self::current_remote_directory`].
+    ///
+    /// # Errors
+    /// Returns an error if disconnected or if SFTP `read_dir` / fallback `ls -la` fails.
     pub async fn list_remote_directory(&mut self, path: &str) -> Result<Vec<RemoteFileEntry>> {
         let target = {
             let t = path.trim();
@@ -206,6 +257,7 @@ impl ScpTransferService {
         Ok(entries)
     }
 
+    /// Lists `target_path` via SFTP when available, falling back to `LC_ALL=C ls -la` over SSH exec.
     async fn list_directory_core(&self, target_path: &str) -> Result<Vec<RemoteFileEntry>> {
         if let Some(ref sftp) = self.sftp
             && self.sftp_available
@@ -248,7 +300,7 @@ impl ScpTransferService {
             return Ok(results);
         }
 
-        // Fallback: SSH `LC_ALL=C ls -la`
+        // Fallback: SSH `LC_ALL=C ls -la` (LC_ALL=C ensures English month names for regex parsing).
         let handle = self.require_handle()?;
         let cmd = format!("LC_ALL=C ls -la {}", escape_posix_arg(target_path));
         let (stdout, _stderr, _code) = exec_command(&handle, &cmd).await?;
@@ -256,6 +308,14 @@ impl ScpTransferService {
     }
 
     /// Uploads a single local file into `remote_directory` via SCP or SFTP.
+    ///
+    /// Falls back to SCP automatically if [`TransferProtocol::Sftp`] is requested on a host where
+    /// SFTP is unavailable. Invokes `progress` throttled to `PROGRESS_THROTTLE` and once more at
+    /// 100% completion.
+    ///
+    /// # Errors
+    /// Returns an error if cancelled, the local file is unreadable, the transfer stalls past
+    /// `TRANSFER_STALL_TIMEOUT`, or the remote server reports an SFTP/SCP error.
     pub async fn upload_file<F>(
         &self,
         local_file_path: &Path,
@@ -373,6 +433,13 @@ impl ScpTransferService {
     }
 
     /// Downloads a single remote file into `local_directory` via SCP or SFTP.
+    ///
+    /// Creates `local_directory` if it does not already exist, falls back to SCP when SFTP is
+    /// unavailable, and emits throttled [`TransferProgress`] updates.
+    ///
+    /// # Errors
+    /// Returns an error if cancelled, local file creation fails, the transfer stalls, or the
+    /// remote server reports an SFTP/SCP error.
     pub async fn download_file<F>(
         &self,
         remote_entry: &RemoteFileEntry,
@@ -467,6 +534,11 @@ impl ScpTransferService {
     }
 
     /// Recursively uploads a local folder and all nested files/subfolders.
+    ///
+    /// Returns a boxed future to support async recursion across arbitrarily nested directory trees.
+    ///
+    /// # Errors
+    /// Returns an error if cancelled, reading the local directory fails, or any nested file upload fails.
     pub fn upload_directory<'a, F>(
         &'a self,
         local_dir: &'a Path,
@@ -512,6 +584,11 @@ impl ScpTransferService {
     }
 
     /// Recursively downloads a remote folder and all nested files/subfolders.
+    ///
+    /// Returns a boxed future to support async recursion across arbitrarily nested directory trees.
+    ///
+    /// # Errors
+    /// Returns an error if cancelled, listing a remote subdirectory fails, or any nested download fails.
     pub fn download_directory<'a, F>(
         &'a self,
         remote_dir: &'a RemoteFileEntry,
@@ -547,6 +624,10 @@ impl ScpTransferService {
         })
     }
 
+    /// Creates a remote directory at `remote_path` using SFTP `mkdir` or fallback `mkdir -p`.
+    ///
+    /// # Errors
+    /// Returns an error if disconnected or if the remote server rejects the directory creation.
     pub async fn create_remote_directory(&self, remote_path: &str) -> Result<()> {
         if let Some(ref sftp) = self.sftp
             && self.sftp_available
@@ -566,6 +647,11 @@ impl ScpTransferService {
         Ok(())
     }
 
+    /// Renames or moves a remote file or directory from `old_path` to `new_path` via SFTP `rename`
+    /// or fallback `mv`.
+    ///
+    /// # Errors
+    /// Returns an error if disconnected or if the remote rename fails.
     pub async fn rename_remote_entry(&self, old_path: &str, new_path: &str) -> Result<()> {
         if let Some(ref sftp) = self.sftp
             && self.sftp_available
@@ -589,6 +675,10 @@ impl ScpTransferService {
         Ok(())
     }
 
+    /// Deletes a remote file or directory (recursively for directories) via SFTP or fallback `rm`.
+    ///
+    /// # Errors
+    /// Returns an error if disconnected or if deleting the remote entry fails.
     pub async fn delete_remote_entry(&self, entry: &RemoteFileEntry) -> Result<()> {
         if let Some(ref sftp) = self.sftp
             && self.sftp_available
@@ -611,7 +701,12 @@ impl ScpTransferService {
         Ok(())
     }
 
-    /// Applies Unix octal permissions (e.g. `644` or `0755`) to a remote file or directory.
+    /// Applies Unix octal permissions (e.g. `644` or `0755`) to a remote file or directory via SFTP
+    /// `set_metadata` or fallback `chmod`.
+    ///
+    /// # Errors
+    /// Returns an error if `octal_mode` is not a 3- or 4-digit octal string, if disconnected, or if
+    /// the remote server rejects the permission change.
     pub async fn change_remote_permissions(&self, remote_path: &str, octal_mode: &str) -> Result<()> {
         let trimmed = octal_mode.trim();
         if !(3..=4).contains(&trimmed.len()) || !trimmed.chars().all(|c| ('0'..='7').contains(&c)) {
@@ -641,6 +736,7 @@ impl ScpTransferService {
         Ok(())
     }
 
+    /// Returns a cloned handle to the active SSH connection or an error if not connected.
     fn require_handle(&self) -> Result<Arc<Handle<FrostSshHandler>>> {
         self.ssh_handle
             .as_ref()
@@ -650,6 +746,7 @@ impl ScpTransferService {
     }
 }
 
+/// Recursively deletes a remote directory and all its descendants over SFTP (depth-first).
 fn delete_sftp_dir_recursive<'a>(
     sftp: &'a SftpSession,
     path: &'a str,
@@ -699,6 +796,10 @@ async fn exec_command(handle: &Handle<FrostSshHandler>, command: &str) -> Result
     ))
 }
 
+/// Shared out-of-band telemetry captured by [`ScpChannelReader`]'s background drainer task.
+///
+/// Allows upload/download error messages to include remote stderr, exit status/signal, SSH window
+/// adjustment counters, and EOF/Close state without needing to lock or consume the channel reader.
 struct ScpChannelDiagnostics {
     closed: AtomicBool,
     eof_seen: AtomicBool,
@@ -724,6 +825,7 @@ impl ScpChannelDiagnostics {
         }
     }
 
+    /// Formats available remote exit status, signal, and stderr into a concise parenthetical suffix.
     fn format_suffix(&self) -> String {
         let mut parts = Vec::new();
         if let Ok(guard) = self.exit_status.lock()
@@ -749,6 +851,7 @@ impl ScpChannelDiagnostics {
         }
     }
 
+    /// Formats comprehensive channel/transport state for unexpected close or write failure errors.
     fn format_close_diagnostics(
         &self,
         ssh_closed: bool,
@@ -805,6 +908,7 @@ struct ScpChannelReader {
 }
 
 impl ScpChannelReader {
+    /// Spawns a background task that drains `read_half` until `ChannelMsg::Close` or drop.
     fn spawn(mut read_half: russh::ChannelReadHalf) -> Self {
         let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let diag = Arc::new(ScpChannelDiagnostics::new());
@@ -823,6 +927,7 @@ impl ScpChannelReader {
                         }
                     }
                     ChannelMsg::ExtendedData { data, ext: 1 } => {
+                        // Cap buffered stderr at 4 KiB to prevent unbounded memory growth.
                         if !data.is_empty()
                             && let Ok(mut stderr) = diag_bg.stderr.lock()
                             && stderr.len() < 4096
@@ -904,6 +1009,7 @@ impl ScpChannelReader {
             .format_close_diagnostics(ssh_closed, disconnect_reason)
     }
 
+    /// Ensures the internal buffer holds at least one unread byte, returning `Ok(false)` on EOF.
     async fn fill(&mut self) -> Result<bool> {
         if self.pos < self.buf.len() {
             return Ok(true);
@@ -920,6 +1026,9 @@ impl ScpChannelReader {
     }
 
     /// Cancel-safe wait for any unexpected remote SCP bytes or channel EOF while uploading.
+    ///
+    /// Safe to drop mid-poll in `tokio::select!`: `mpsc::UnboundedReceiver::recv` is cancel-safe,
+    /// and any already-buffered bytes are returned immediately before awaiting the channel.
     async fn recv_during_upload(&mut self) -> Option<Vec<u8>> {
         if self.pos < self.buf.len() {
             let rest = self.buf[self.pos..].to_vec();
@@ -930,6 +1039,7 @@ impl ScpChannelReader {
         self.rx.recv().await
     }
 
+    /// Reads a single byte from the SCP channel, failing on unexpected EOF.
     async fn read_byte(&mut self) -> Result<u8> {
         if !self.fill().await? {
             return Err(anyhow!(
@@ -942,6 +1052,7 @@ impl ScpChannelReader {
         Ok(b)
     }
 
+    /// Reads until `\n` (inclusive) or EOF, decoding lossily as UTF-8.
     async fn read_line_lossy(&mut self) -> Result<String> {
         let mut line = Vec::new();
         loop {
@@ -958,6 +1069,7 @@ impl ScpChannelReader {
         Ok(String::from_utf8_lossy(&line).into_owned())
     }
 
+    /// Reads up to `max_len` bytes of SCP payload data, returning an empty `Vec` on EOF.
     async fn read_chunk(&mut self, max_len: usize) -> Result<Vec<u8>> {
         if !self.fill().await? {
             return Ok(Vec::new());
@@ -969,6 +1081,8 @@ impl ScpChannelReader {
         Ok(out)
     }
 
+    /// Awaits a single-byte SCP protocol acknowledgement (`0x00` = OK, `0x01` = warning/error,
+    /// `0x02` = fatal error followed by a newline-terminated message).
     async fn check_ack_with_timeout(
         &mut self,
         timeout: Duration,
@@ -1007,6 +1121,8 @@ impl ScpChannelReader {
         }
     }
 
+    /// Formats an unsolicited remote SCP packet received mid-upload (e.g., disk full or permission
+    /// denied error frames `0x01`/`0x02` emitted by `scp -t`), reading any remaining line tail.
     async fn format_unexpected_upload_bytes(&mut self, first_chunk: Vec<u8>) -> String {
         let mut combined = first_chunk;
         if !combined.contains(&b'\n')
@@ -1039,6 +1155,11 @@ impl ScpChannelReader {
 /// Uses cancel-safe chunk writes multiplexed against live remote channel events (SCP errors,
 /// stderr, EOF/Close), cooperative cancellation, and a self-healing stall watchdog so a remote
 /// error or `ChannelTx` wakeup race can never silently hang the transfer.
+///
+/// # Errors
+/// Returns an error if opening the SSH exec channel fails, the remote `scp -t` process rejects
+/// the handshake or file header, the transfer is cancelled, the writer stalls past
+/// `TRANSFER_STALL_TIMEOUT`, or the final acknowledgement fails.
 pub async fn scp_upload_file<H, F>(
     handle: &Handle<H>,
     local_path: &Path,
@@ -1065,6 +1186,8 @@ where
     .await
 }
 
+/// Internal implementation of [`scp_upload_file`] accepting an optional [`DisconnectReasonSlot`]
+/// for enriched close diagnostics.
 #[allow(clippy::too_many_arguments)]
 async fn scp_upload_file_inner<H, F>(
     handle: &Handle<H>,
@@ -1084,14 +1207,18 @@ where
     let cmd = format!("scp -t {}", escape_posix_arg(remote_path));
     channel.exec(true, cmd).await?;
 
+    // Split channel so a dedicated background task continuously drains inbound messages
+    // (including WindowAdjusted) while we stream payload bytes on write_half.
     let (read_half, write_half) = channel.split();
     let mut reader = ScpChannelReader::spawn(read_half);
     let mut writer = write_half.make_writer();
 
+    // Step 1: Wait for remote `scp -t` initial ready ACK (0x00).
     reader
         .check_ack_with_timeout(TRANSFER_STALL_TIMEOUT, cancel)
         .await?;
 
+    // Step 2: Send SCP file header "C<mode> <size> <filename>\n" and await ACK.
     let header = format!("C0644 {total_bytes} {file_name}\n");
     tokio::select! {
         res = async {
@@ -1117,6 +1244,7 @@ where
         .check_ack_with_timeout(TRANSFER_STALL_TIMEOUT, cancel)
         .await?;
 
+    // Step 3: Stream file payload in 64 KiB local reads using cancel-safe partial writes.
     let mut file = tokio::fs::File::open(local_path).await?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut sent = 0u64;
@@ -1135,6 +1263,9 @@ where
             let mut observed_adjusts = reader.window_adjust_count();
 
             loop {
+                // `biased;` prioritizes immediate cancellation and remote errors over writing more
+                // bytes, and `writer.write` (single partial write) is cancel-safe if preempted by
+                // the `SCP_SELF_HEAL_WAIT` watchdog timer.
                 let write_res: Option<std::io::Result<usize>> = tokio::select! {
                     biased;
                     _ = wait_cancelled(cancel) => {
@@ -1215,6 +1346,7 @@ where
 
                         let writable_now = write_half.writable_packet_size().await;
                         let current_adjusts = reader.window_adjust_count();
+                        // Any new WindowAdjusted message means the server is still actively consuming data.
                         if current_adjusts > observed_adjusts {
                             observed_adjusts = current_adjusts;
                             stall_start = Instant::now();
@@ -1266,7 +1398,7 @@ where
         }
     }
 
-    // Trailing null byte signals end of file payload in SCP protocol.
+    // Step 4: Trailing NUL byte signals end of file payload in the SCP protocol.
     tokio::select! {
         res = async {
             writer.write_all(&[0u8]).await?;
@@ -1288,6 +1420,7 @@ where
         }
     }
 
+    // Step 5: Await final remote ACK confirming the file was flushed on disk.
     reader
         .check_ack_with_timeout(SCP_FINAL_ACK_TIMEOUT, cancel)
         .await?;
@@ -1297,6 +1430,14 @@ where
 }
 
 /// Pure-Rust SCP source download (`scp -f <remote_path>`).
+///
+/// Executes `scp -f` on a fresh SSH exec channel, parses the remote `C<mode> <size> <name>\n`
+/// header, streams `size` bytes into `local_target`, and validates the trailing status byte.
+///
+/// # Errors
+/// Returns an error if the remote header is malformed or indicates an SCP error, the download is
+/// cancelled, the channel closes prematurely or stalls past `TRANSFER_STALL_TIMEOUT`, or local
+/// file I/O fails.
 pub async fn scp_download_file<H, F>(
     handle: &Handle<H>,
     remote_path: &str,
@@ -1317,7 +1458,7 @@ where
     let mut reader = ScpChannelReader::spawn(read_half);
     let mut writer = write_half.make_writer();
 
-    // Send initial NUL ready byte.
+    // Step 1: Send initial NUL ready byte so remote `scp -f` transmits the file header.
     writer.write_all(&[0u8]).await?;
     writer.flush().await?;
 
@@ -1338,6 +1479,7 @@ where
     };
     let trimmed = line.trim_end_matches(['\r', '\n']);
 
+    // Status prefix 0x01/0x02 indicates an error message from remote `scp -f`.
     if let Some(rest) = trimmed
         .strip_prefix('\x01')
         .or_else(|| trimmed.strip_prefix('\x02'))
@@ -1345,6 +1487,7 @@ where
         return Err(anyhow!("Remote SCP error: {rest}"));
     }
 
+    // Parse "C<mode> <size> <filename>".
     let Some(rest) = trimmed.strip_prefix('C') else {
         return Err(anyhow!(
             "Unexpected SCP header from server: {trimmed}{}",
@@ -1359,10 +1502,11 @@ where
         .parse()
         .with_context(|| format!("Invalid SCP file size '{size_str}'"))?;
 
-    // Acknowledge header so server begins sending file bytes.
+    // Step 2: Acknowledge header so server begins sending file bytes.
     writer.write_all(&[0u8]).await?;
     writer.flush().await?;
 
+    // Step 3: Stream exact `total_bytes` payload to disk.
     let mut file = tokio::fs::File::create(local_target).await?;
     let mut remaining = total_bytes;
     let mut received = 0u64;
@@ -1412,7 +1556,7 @@ where
     }
     file.flush().await?;
 
-    // Read trailing status byte from server, then send final ACK.
+    // Step 4: Read trailing status byte from server, then send final ACK.
     reader
         .check_ack_with_timeout(TRANSFER_STALL_TIMEOUT, cancel)
         .await?;
@@ -1423,6 +1567,8 @@ where
     Ok(())
 }
 
+/// Converts a POSIX file mode bitmask (from SFTP `FileAttributes`) into a 10-character `ls`-style
+/// permission string (e.g., `"drwxr-xr-x"` or `"-rw-r--r--"`).
 fn format_unix_mode(mode: u32, is_dir: bool, is_symlink: bool) -> String {
     let kind = if is_dir {
         'd'

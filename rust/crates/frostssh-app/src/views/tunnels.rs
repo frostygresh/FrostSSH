@@ -1,3 +1,10 @@
+//! SSH Tunnels page view (`TunnelsPage.xaml` WinUI 3 counterpart).
+//!
+//! Manages optional SSH port-forwarding definitions—Local (`-L`), Remote (`-R`),
+//! and Dynamic SOCKS5 (`-D`)—with per-tunnel Start/Stop lifecycle controls,
+//! auto-start badges, bind-endpoint clipboard copy, a global `Stop All` button,
+//! and a live scrolling activity log pinned to the bottom of the page.
+
 use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Stroke};
 use frostssh_core::{TunnelProfile, TunnelRunState};
 
@@ -9,18 +16,26 @@ use crate::ui_kit::{
     page_header, standard_button, standard_button_enabled, status_dot,
 };
 
+/// Renders the SSH Tunnels page, splitting vertical space between the scrollable
+/// tunnel list and the bottom activity log panel.
+///
+/// Row actions (`want_add_tunnel`, `toggle_tunnel`, `edit_tunnel`, `delete_tunnel`)
+/// are deferred until after the page frame renders so vault and modal mutations
+/// occur cleanly outside the list iteration.
 pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
     let t = FluentTokens::for_ui(ui);
     let hosts = app.vault.get_hosts();
     let tunnels = app.vault.get_tunnels();
     let active_count = app.tunnel_manager.active_count();
 
+    // Deferred actions collected from header/row controls.
     let mut want_add_tunnel = false;
     let mut toggle_tunnel: Option<TunnelProfile> = None;
     let mut edit_tunnel: Option<TunnelProfile> = None;
     let mut delete_tunnel: Option<TunnelProfile> = None;
 
     page_frame(ui, |ui| {
+        // --- Page Header (New Tunnel & Stop All) ---
         page_header(
             ui,
             "SSH Tunnels",
@@ -43,6 +58,9 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
 
         ui.add_space(14.0);
 
+        // --- Tunnel List Region ---
+        // Reserve a fixed 172 px footer for the Tunnel Activity Log card so the
+        // upper tunnel list scrolls cleanly without pushing the log off-screen.
         let log_card_h = 172.0_f32;
         let list_height = (ui.available_height() - log_card_h - 14.0).max(160.0);
 
@@ -147,6 +165,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                                 });
                                             });
 
+                                            // Right-aligned row controls (Start/Stop is disabled while Starting).
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
@@ -207,6 +226,8 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
         ui.add_space(12.0);
 
         // --- Tunnel Activity Log Card ---
+        // Lock min/max height to match the `log_card_h` budget reserved above and
+        // keep the inner ScrollArea stuck to the newest log lines at the bottom.
         fluent_card(ui, 12, |ui| {
             ui.set_min_width(ui.available_width());
             ui.set_min_height((log_card_h - 24.0).max(110.0));
@@ -261,6 +282,8 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
         });
     });
 
+    // --- Apply Deferred Actions ---
+    // Require at least one saved host before opening the tunnel editor modal.
     if want_add_tunnel {
         if let Some(first_host) = hosts.first() {
             app.modal = Some(ActiveModal::TunnelEditor(TunnelEditorState::from_existing(

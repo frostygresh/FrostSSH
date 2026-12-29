@@ -1,3 +1,16 @@
+//! Interactive SSH PTY shell session runner and UI command/event channels.
+//!
+//! # Session Lifecycle
+//!
+//! [`spawn_terminal_session`] launches a detached Tokio task that:
+//! 1. Connects and authenticates via [`SshConnectionFactory`].
+//! 2. Opens an SSH session channel, allocates a PTY (`request_pty`), and launches a shell (`request_shell`).
+//! 3. Auto-starts any [`crate::models::TunnelProfile`] entries linked to the host with
+//!    `auto_start_with_host == true`, sharing the same SSH connection.
+//! 4. Multiplexes UI [`TerminalCommand`] messages (keystrokes, window resizes, disconnect) against
+//!    incoming SSH `stdout`/`stderr` bytes via `tokio::select!`.
+//! 5. Tears down all attached tunnels and sends an SSH disconnect upon exit or remote EOF/Close.
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -16,47 +29,71 @@ use crate::vault::VaultService;
 /// Connection lifecycle states for an interactive SSH terminal session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionConnectionState {
+    /// Session is closed cleanly or has not started yet.
     Disconnected,
+    /// TCP/SSH handshake, host-key verification, authentication, or PTY setup is in progress.
     Connecting,
+    /// Interactive remote shell is active and accepting input.
     Connected,
+    /// Session terminated due to a connection, authentication, or PTY/shell setup error.
     Error,
 }
 
 /// Commands sent from the UI to a live SSH terminal background task.
 #[derive(Debug)]
 pub enum TerminalCommand {
+    /// Raw UTF-8 / VT escape sequence bytes typed or pasted by the user.
     Input(Vec<u8>),
-    Resize { cols: u32, rows: u32 },
+    /// New terminal grid dimensions in character cells (`cols` x `rows`).
+    Resize {
+        /// Visible column count (width in characters).
+        cols: u32,
+        /// Visible row count (height in lines).
+        rows: u32,
+    },
+    /// Requests a graceful EOF + channel close and SSH disconnect.
     Disconnect,
 }
 
 /// Events emitted by a live SSH terminal background task back to the UI.
 #[derive(Debug)]
 pub enum TerminalEvent {
+    /// Raw PTY output bytes (both `Data` and `ExtendedData`) to feed into the VT emulator.
     Output(Vec<u8>),
+    /// Lifecycle state transition notification.
     StateChanged(SessionConnectionState),
+    /// Non-fatal informational banner (e.g., auto-started tunnel status).
     StatusMessage(String),
+    /// Fatal error message emitted prior to transitioning to [`SessionConnectionState::Error`].
     Error(String),
+    /// Updated count of host-scoped auto-start tunnels currently piggybacking on this SSH session.
     AttachedTunnelsChanged(usize),
 }
 
-/// Handle controlling a running [`SshTerminalSession`] task.
+/// Handle controlling a running SSH terminal task created by [`spawn_terminal_session`].
 pub struct TerminalSessionHandle {
+    /// Unique identifier for this terminal session tab.
     pub session_id: Uuid,
     cmd_tx: mpsc::UnboundedSender<TerminalCommand>,
 }
 
 impl TerminalSessionHandle {
+    /// Queues raw input bytes to be written to the remote shell channel.
     pub fn send_input(&self, bytes: Vec<u8>) {
         let _ = self.cmd_tx.send(TerminalCommand::Input(bytes));
     }
 
+    /// Sends an SSH `window-change` notification to update remote PTY dimensions.
+    ///
+    /// Ignores degenerate zero-sized updates that can occur while a window is minimized.
     pub fn resize(&self, cols: u32, rows: u32) {
         if cols > 0 && rows > 0 {
             let _ = self.cmd_tx.send(TerminalCommand::Resize { cols, rows });
         }
     }
 
+    /// Signals the background session task to close the shell channel, stop attached tunnels,
+    /// and disconnect the SSH transport.
     pub fn disconnect(&self) {
         let _ = self.cmd_tx.send(TerminalCommand::Disconnect);
     }
@@ -64,6 +101,10 @@ impl TerminalSessionHandle {
 
 /// Spawns an interactive SSH PTY shell session on the Tokio runtime, returning a command handle
 /// and an event receiver for terminal output and lifecycle notifications.
+///
+/// The initial `cols` and `rows` are clamped to a safe minimum (`20` x `5`) when requesting the
+/// remote PTY. If `host.startup_command` is non-empty, it is transmitted with a trailing `\r`
+/// immediately after the shell opens.
 pub fn spawn_terminal_session(
     host: HostProfile,
     cols: u32,
@@ -128,6 +169,7 @@ pub fn spawn_terminal_session(
             }
         };
 
+        // Guard against tiny initial widget sizes before the first layout pass completes.
         let safe_cols = cols.max(20);
         let safe_rows = rows.max(5);
 
@@ -161,7 +203,7 @@ pub fn spawn_terminal_session(
             return;
         }
 
-        // Start any auto-start tunnels linked to this host.
+        // Start any auto-start tunnels linked to this host on the same SSH transport.
         let mut attached_guards: Vec<ActiveForwardGuard> = Vec::new();
         if !host.id.is_nil() {
             let auto_tunnels: Vec<_> = vault
@@ -200,6 +242,7 @@ pub fn spawn_terminal_session(
             }
         }
 
+        // Record last-connected timestamp only for persisted vault hosts (not ad-hoc quick connects).
         if !host.id.is_nil() && vault.get_host(host.id).is_some() {
             let _ = vault.mark_host_connected(host.id);
         }
@@ -208,6 +251,7 @@ pub fn spawn_terminal_session(
             SessionConnectionState::Connected,
         ));
 
+        // Send the optional startup command with CR to execute it on the interactive PTY.
         if let Some(ref startup) = host.startup_command {
             let cmd_trimmed = startup.trim_end();
             if !cmd_trimmed.is_empty() {
@@ -217,6 +261,7 @@ pub fn spawn_terminal_session(
             }
         }
 
+        // Main interactive I/O loop: multiplex user commands against remote PTY output.
         loop {
             tokio::select! {
                 cmd = cmd_rx.recv() => {
@@ -256,6 +301,7 @@ pub fn spawn_terminal_session(
             }
         }
 
+        // Clean up attached port forwards before tearing down the shared SSH transport.
         for guard in attached_guards {
             guard.stop().await;
         }

@@ -1,3 +1,10 @@
+//! Hosts page view (`HostsPage.xaml` WinUI 3 counterpart).
+//!
+//! Provides a top Quick Connect bar for ad-hoc SSH sessions, a live search box
+//! paired with a persisted view-mode switcher (List, Compact, and responsive
+//! Tiles), and saved host profile cards with Terminal, SCP, Edit, and Delete
+//! actions (plus double-click-to-connect in List and Compact modes).
+
 use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2};
 use frostssh_core::{AuthMethodType, HostProfile, HostsViewMode, TerminalTypeCatalog};
 use uuid::Uuid;
@@ -11,8 +18,15 @@ use crate::ui_kit::{
     toggle_icon_button,
 };
 
+/// Renders the Hosts page, including Quick Connect, search/view-mode controls,
+/// and the saved SSH hosts gallery.
+///
+/// User actions triggered inside host cards are collected into local deferred
+/// options (`action_terminal`, `action_scp`, `action_edit`, `action_delete`)
+/// and applied after the gallery finishes rendering to keep `app` borrows clean.
 pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
     let t = FluentTokens::for_ui(ui);
+    // Snapshot vault collections once per frame to avoid repeated lock acquisition while rendering.
     let settings = app.vault.get_settings();
     let hosts = app.vault.get_hosts();
     let creds = app.vault.get_credentials();
@@ -46,6 +60,8 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
             );
             ui.add_space(8.0);
 
+            // Split remaining horizontal width proportionally (62% host, 38% username)
+            // after reserving fixed slots for Port, Terminal Type, Connect button, and gaps.
             let avail = ui.available_width();
             let port_w = 78.0_f32;
             let term_w = 160.0_f32;
@@ -107,6 +123,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                         });
                 });
 
+                // Blank label aligns the Connect button vertically with the labeled inputs.
                 labeled_field(ui, " ", |ui| {
                     if accent_button(ui, Some(icons::TERMINAL), "Connect").clicked() {
                         trigger_quick_connect = true;
@@ -114,6 +131,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                 });
             });
 
+            // Build an unsaved ad-hoc HostProfile (Uuid::nil()) defaulting username to "root".
             if trigger_quick_connect {
                 let hostname = app.quick_host.trim().to_string();
                 if hostname.is_empty() {
@@ -142,6 +160,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
 
         ui.add_space(14.0);
 
+        // Case-insensitive substring filter across name, hostname, username, and group.
         let query = app.hosts_search.trim().to_lowercase();
         let filtered: Vec<&HostProfile> = hosts
             .iter()
@@ -159,6 +178,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
         let current_mode = settings.hosts_view_mode;
 
         ui.horizontal(|ui| {
+            // Custom Fluent-styled search box with leading icon and inline clear button.
             let search_w = (ui.available_width() - 190.0).max(180.0);
             Frame::NONE
                 .fill(ui.visuals().extreme_bg_color)
@@ -191,6 +211,8 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                     });
                 });
 
+            // Right-to-left layout renders the toggle buttons in reverse visual order:
+            // [count] [List] [Compact] [Tiles].
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if toggle_icon_button(ui, current_mode == HostsViewMode::Tiles, icons::TILES, "Tile view")
@@ -223,12 +245,14 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
             });
         });
 
+        // Persist the newly selected List/Compact/Tiles mode immediately to the vault.
         if let Some(mode) = new_view_mode {
             let _ = app.vault.update_settings(|s| s.hosts_view_mode = mode);
         }
 
         ui.add_space(10.0);
 
+        // --- Empty State (no saved hosts) ---
         if hosts.is_empty() {
             if empty_state(
                 ui,
@@ -242,11 +266,13 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
             return;
         }
 
+        // Deferred row/card actions applied after the scroll gallery finishes rendering.
         let mut action_terminal: Option<HostProfile> = None;
         let mut action_scp: Option<HostProfile> = None;
         let mut action_edit: Option<HostProfile> = None;
         let mut action_delete: Option<HostProfile> = None;
 
+        // Resolves each host's auth method and linked key/credential UUID into a short label.
         let build_auth_summary = |h: &HostProfile| -> String {
             match h.auth_method {
                 AuthMethodType::PrivateKey => match h.ssh_key_id {
@@ -345,6 +371,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                         });
                                     });
 
+                                    // Right-aligned row actions (visually ordered: Terminal, SCP, Edit, Delete).
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         if icon_button(ui, icons::DELETE, "Delete Host").clicked() {
@@ -390,6 +417,8 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 10.0;
                                     ui.label(icon_text(icons::SERVER, 14.0, t.accent_text));
+                                    // Fixed-width truncated columns keep name, endpoint, and badges
+                                    // vertically aligned across compact rows.
                                     ui.allocate_ui_with_layout(
                                         Vec2::new(180.0, 22.0),
                                         Layout::left_to_right(Align::Center),
@@ -424,6 +453,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                     badge_pill(ui, &h.group, t.pill_bg, t.pill_fg, false);
                                     badge_pill(ui, &h.terminal_type, t.pill_bg, t.pill_fg, true);
 
+                                    // Right-aligned compact icon actions (Terminal, SCP, Edit, Delete).
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         if icon_button_sized(
@@ -495,6 +525,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
 
                 // --- Responsive Tile View (matches HostsPage.xaml GridView) ---
                 HostsViewMode::Tiles => {
+                    // Compute how many 286 px tiles fit across the available width (at least 1).
                     let avail_w = ui.available_width();
                     let tile_w = 286.0_f32;
                     let cols = ((avail_w / (tile_w + 10.0)).floor() as usize).max(1);
@@ -510,6 +541,8 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                     .corner_radius(CornerRadius::same(8))
                                     .inner_margin(Margin::same(14))
                                     .show(ui, |ui| {
+                                        // Lock both min and max width (tile_w minus 2*14 px padding)
+                                        // so every grid cell maintains identical width regardless of text length.
                                         let inner = tile_w - 28.0;
                                         ui.set_min_width(inner);
                                         ui.set_max_width(inner);
@@ -620,6 +653,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                 }
             });
 
+        // --- Apply Deferred Card Actions ---
         if let Some(h) = action_terminal {
             app.request_open_terminal(h);
         }

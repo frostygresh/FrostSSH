@@ -1,3 +1,15 @@
+//! Windows 11 Fluent Design theming, terminal color palettes, and system font configuration.
+//!
+//! This module defines three visual subsystems shared across the UI:
+//! - [`TerminalPalette`]: Named 16-color ANSI + cursor/selection palettes paired with
+//!   full 256-color (xterm 6x6x6 cube + 24-step grayscale) and 24-bit RGB resolution
+//!   for `vt100::Color` values.
+//! - [`FluentTokens`] and [`apply_app_theme`]: Semantic Dark and Light color tokens
+//!   aligned with WinUI 3 Mica surfaces, mapped onto `egui::Style` and `egui::Visuals`.
+//! - [`configure_terminal_fonts`]: Multi-tier system font loader that discovers
+//!   `Segoe UI`, `Segoe Fluent Icons`, the user's preferred monospace terminal font,
+//!   and symbol fallbacks from OS font directories.
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -9,15 +21,24 @@ use egui::{
 /// Complete 16-color ANSI + UI palette for the terminal emulator widget.
 #[derive(Debug, Clone, Copy)]
 pub struct TerminalPalette {
+    /// Default terminal canvas background color.
     pub background: Color32,
+    /// Default terminal text foreground color.
     pub foreground: Color32,
+    /// Primary cursor fill/stroke color (also used for focused border and scrollback badge).
     pub cursor: Color32,
+    /// Contrasting glyph color rendered inside a solid block cursor.
     pub cursor_accent: Color32,
+    /// Translucent overlay color painted over selected terminal cells.
     pub selection_bg: Color32,
+    /// Standard 16 ANSI colors: indices `0..=7` normal, `8..=15` bright.
     pub ansi: [Color32; 16],
 }
 
 impl TerminalPalette {
+    /// Resolves a named terminal color theme from `TerminalTypeCatalog::TERMINAL_THEMES`.
+    ///
+    /// Unrecognized names fall back to the default `"Frost Dark"` palette.
     pub fn by_name(name: &str) -> Self {
         match name {
             "One Dark" => Self {
@@ -173,6 +194,10 @@ impl TerminalPalette {
         }
     }
 
+    /// Converts a `vt100::Color` cell attribute into a concrete `egui::Color32`.
+    ///
+    /// When `color` is `vt100::Color::Default`, `is_fg` selects between
+    /// [`Self::foreground`] and [`Self::background`].
     pub fn resolve_color(&self, color: vt100::Color, is_fg: bool) -> Color32 {
         match color {
             vt100::Color::Default => {
@@ -187,6 +212,10 @@ impl TerminalPalette {
         }
     }
 
+    /// Maps an xterm 256-color index into RGB space:
+    /// - `0..=15`: theme-defined 16-color ANSI palette.
+    /// - `16..=231`: standard 6x6x6 RGB color cube (`0, 95, 135, 175, 215, 255`).
+    /// - `232..=255`: 24-step grayscale ramp (`8..=238` in increments of `10`).
     fn resolve_idx(&self, idx: u8) -> Color32 {
         if idx < 16 {
             self.ansi[idx as usize]
@@ -204,6 +233,7 @@ impl TerminalPalette {
     }
 }
 
+/// Const helper for constructing an opaque `Color32` from RGB byte literals.
 const fn hex(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
@@ -211,35 +241,59 @@ const fn hex(r: u8, g: u8, b: u8) -> Color32 {
 /// Windows 11 Fluent Design semantic color tokens (matching WinUI 3 Dark & Light Mica).
 #[derive(Debug, Clone, Copy)]
 pub struct FluentTokens {
+    /// Left navigation rail background surface.
     pub sidebar_bg: Color32,
+    /// Main workspace canvas fill behind cards and content.
     pub canvas_bg: Color32,
+    /// Elevated card surface (`CardBackgroundFillColorDefaultBrush`).
     pub card_bg: Color32,
+    /// Hairline border stroke around cards, buttons, and inputs.
     pub card_stroke: Color32,
+    /// Resting fill for standard buttons, switches, and secondary containers.
     pub subtle_bg: Color32,
+    /// Hovered/selected fill for standard buttons and navigation items.
     pub subtle_hover: Color32,
+    /// Neutral badge pill background fill.
     pub pill_bg: Color32,
+    /// Neutral badge pill text foreground.
     pub pill_fg: Color32,
+    /// Primary brand accent fill (CTA buttons, active nav pill, toggles).
     pub accent: Color32,
+    /// Hovered accent fill for interactive CTA controls.
     pub accent_hover: Color32,
+    /// High-contrast foreground rendered on top of [`Self::accent`].
     pub accent_fg: Color32,
+    /// Accent color tuned for legibility on neutral dark/light text surfaces.
     pub accent_text: Color32,
+    /// Primary body and heading text color.
     pub text_primary: Color32,
+    /// Secondary descriptive and subtitle text color.
     pub text_secondary: Color32,
+    /// Muted tertiary hints, disabled labels, and empty-state icons.
     pub text_tertiary: Color32,
+    /// Success `InfoBar` banner fill.
     pub success_bg: Color32,
+    /// Success `InfoBar` hairline border color.
     pub success_stroke: Color32,
+    /// Success icon/badge accent foreground.
     pub success_fg: Color32,
+    /// Informational attention pill/banner background fill.
     pub attention_bg: Color32,
+    /// Informational attention pill/banner foreground color.
     pub attention_fg: Color32,
+    /// Warm amber tint used for local/remote folder icons in the SCP browser.
     pub folder_icon: Color32,
+    /// Subtle divider line separating sidebar and layout regions.
     pub divider: Color32,
 }
 
 impl FluentTokens {
+    /// Returns the active [`FluentTokens`] palette for the current `egui::Ui` mode.
     pub fn for_ui(ui: &egui::Ui) -> Self {
         Self::from_dark_mode(ui.visuals().dark_mode)
     }
 
+    /// Returns either the Windows 11 Dark or Light Fluent token set.
     pub fn from_dark_mode(dark: bool) -> Self {
         if dark {
             Self {
@@ -295,15 +349,22 @@ impl FluentTokens {
     }
 }
 
-/// Status colors shared across views.
+/// Connected / running / success status dot and label color.
 pub const STATUS_GREEN: Color32 = Color32::from_rgb(108, 203, 95);
+/// Connecting / warning / first-time TOFU verification status color.
 pub const STATUS_ORANGE: Color32 = Color32::from_rgb(245, 166, 35);
+/// Error / destructive action / changed host-key alert color.
 pub const STATUS_RED: Color32 = Color32::from_rgb(248, 81, 73);
+/// Idle / disconnected / inactive status dot color.
 pub const STATUS_GRAY: Color32 = Color32::from_rgb(139, 148, 158);
 
+/// Custom `egui::FontFamily::Name` key under which `Segoe Fluent Icons` is registered.
 pub const FLUENT_ICONS_FAMILY: &str = "FluentIcons";
 
 /// Applies authentic Windows 11 Fluent Dark or Light visuals across the entire application.
+///
+/// Accepts `"Light"`, `"Dark"`, or any other value (such as `"System"`) to follow
+/// the operating system theme reported by `ctx.system_theme()`.
 pub fn apply_app_theme(ctx: &egui::Context, theme_name: &str) {
     let dark = match theme_name {
         "Light" => false,
@@ -405,9 +466,16 @@ pub fn apply_app_theme(ctx: &egui::Context, theme_name: &str) {
 /// Configures Windows 11 typography (`Segoe UI`), `Segoe Fluent Icons` (`SegoeIcons.ttf`),
 /// and the user's selected monospace terminal font (`CascadiaMono.ttf`, `consola.ttf`, etc.)
 /// plus `seguisym.ttf` symbol fallback.
+///
+/// The monospace fallback chain is built in priority order:
+/// 1. User-selected `preferred_font` (e.g. `Cascadia Code`, `JetBrains Mono`, `Fira Code`).
+/// 2. `CascadiaMono.ttf` / `consola.ttf` as a guaranteed monospace backup.
+/// 3. `seguisym.ttf` / `seguiemj.ttf` for Unicode symbols and glyphs absent from monospace faces.
+/// 4. `egui`'s built-in default monospace fonts at the tail of the list.
 pub fn configure_terminal_fonts(ctx: &egui::Context, preferred_font: &str) {
     let mut fonts = FontDefinitions::default();
 
+    // Build platform-specific system + per-user font search directories.
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     #[cfg(windows)]
     {
@@ -442,7 +510,7 @@ pub fn configure_terminal_fonts(ctx: &egui::Context, preferred_font: &str) {
         None
     };
 
-    // 1. Windows 11 Segoe UI Proportional UI font
+    // 1. Windows 11 Segoe UI Proportional UI font (prepended ahead of egui's bundled font).
     if let Some(bytes) = find_font_bytes(&["segoeui.ttf", "SegUIVar.ttf"]) {
         fonts.font_data.insert(
             "frost_segoe_ui".to_owned(),
@@ -453,7 +521,8 @@ pub fn configure_terminal_fonts(ctx: &egui::Context, preferred_font: &str) {
         }
     }
 
-    // 2. Windows 11 Segoe Fluent Icons font (exact glyphs used in WinUI 3 XAML)
+    // 2. Windows 11 Segoe Fluent Icons font (exact glyphs used in WinUI 3 XAML;
+    // falls back to `segmdl2.ttf` on Windows 10).
     if let Some(bytes) = find_font_bytes(&["SegoeIcons.ttf", "segmdl2.ttf"]) {
         fonts.font_data.insert(
             "frost_fluent_icons".to_owned(),
@@ -501,6 +570,8 @@ pub fn configure_terminal_fonts(ctx: &egui::Context, preferred_font: &str) {
         inserted_mono.push("frost_mono_primary".to_owned());
     }
 
+    // Ensure Cascadia Mono / Consolas remains available as a secondary monospace fallback
+    // when the user picks a third-party font with narrower Unicode coverage.
     if preferred_font != "Cascadia Mono"
         && let Some(bytes) = find_font_bytes(&["CascadiaMono.ttf", "consola.ttf"])
     {
@@ -522,6 +593,8 @@ pub fn configure_terminal_fonts(ctx: &egui::Context, preferred_font: &str) {
         }
     }
 
+    // Insert in reverse order at index 0 so `inserted_mono[0]` ends up highest priority
+    // ahead of egui's built-in monospace fallbacks.
     if !inserted_mono.is_empty()
         && let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace)
     {

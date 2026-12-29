@@ -1,3 +1,21 @@
+//! SSH transport connection factory, TOFU host-key verification, and authentication orchestration.
+//!
+//! # Key Design Invariants
+//!
+//! - **Trust-On-First-Use (TOFU)**: [`FrostSshHandler`]'s `check_server_key` compares the server's
+//!   SHA-256 host key fingerprint against [`VaultService`]. Exact matches succeed immediately;
+//!   when `strict_host_key_checking` is disabled, never-before-seen hosts are auto-trusted while
+//!   *changed* host keys always trigger the approval callback (or fail closed if no callback is set).
+//! - **Authentication Fallback**: Public-key auth negotiates the strongest server-supported RSA
+//!   signature hash (`rsa-sha2-512` / `rsa-sha2-256`) for RSA keys. Password/interactive auth tries
+//!   standard `password` auth first and falls back to `keyboard-interactive` for PAM-based OpenSSH
+//!   servers.
+//! - **Remote Port Forwarding Dispatch**: Incoming `forwarded-tcpip` channels from `-R` tunnels are
+//!   looked up by bound port in [`RemoteForwardMap`] and spliced to the local target via
+//!   `tokio::io::copy_bidirectional`.
+//! - **Disconnect Diagnostics**: Transport errors and remote `SSH_MSG_DISCONNECT` reasons are
+//!   recorded in [`DisconnectReasonSlot`] so long-running transfers can surface actionable causes.
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -20,35 +38,53 @@ use crate::vault::VaultService;
 /// or host-key-change warnings.
 #[derive(Debug, Clone)]
 pub struct HostKeyPromptInfo {
+    /// Remote server hostname or IP address.
     pub hostname: String,
+    /// Remote server SSH port.
     pub port: u16,
+    /// OpenSSH algorithm name advertised by the server (e.g., `"ssh-ed25519"`).
     pub algorithm: String,
+    /// Unpadded Base64 SHA-256 fingerprint of the presented host key (`SHA256:...`).
     pub fingerprint_sha256: String,
+    /// `true` when a different fingerprint was previously pinned for this `(hostname, port)` (potential MITM warning).
     pub is_key_changed: bool,
+    /// Previously pinned SHA-256 fingerprint when `is_key_changed` is `true`.
     pub previous_fingerprint_sha256: Option<String>,
 }
 
 /// Ephemeral credentials supplied interactively at connect time (held only in memory).
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeCredentials {
+    /// Interactive password entered by the user when no stored credential is used.
     pub password: Option<String>,
+    /// Interactive passphrase entered to unlock a passphrase-protected private key not storing its passphrase in the vault.
     pub key_passphrase: Option<String>,
 }
 
 /// Async callback invoked when a remote server presents an unknown or changed SSH host key.
+///
+/// Returning `true` trusts and persists the presented key in [`VaultService`]; returning `false`
+/// aborts the SSH handshake.
 pub type HostKeyApprovalCallback =
     Arc<dyn Fn(HostKeyPromptInfo) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
 /// Destination mapping for an active remote port forward (`-R`).
 #[derive(Debug, Clone)]
 pub struct RemoteForwardTarget {
+    /// Local target interface/hostname to dial when the remote server accepts a forwarded connection.
     pub local_host: String,
+    /// Local target TCP port to dial.
     pub local_port: u16,
+    /// Optional channel for emitting forwarding activity and warning messages to tunnel logs.
     pub log_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// Display name of the owning tunnel profile, included in log entries.
     pub tunnel_name: String,
 }
 
+/// Shared lookup table mapping remote-bound TCP ports to their local [`RemoteForwardTarget`].
 pub type RemoteForwardMap = Arc<RwLock<HashMap<u32, RemoteForwardTarget>>>;
+
+/// Thread-safe slot capturing the most recent `SSH_MSG_DISCONNECT` or transport error reason.
 pub type DisconnectReasonSlot = Arc<StdMutex<Option<String>>>;
 
 /// `russh::client::Handler` implementing TOFU host key verification against [`VaultService`]
@@ -63,6 +99,7 @@ pub struct FrostSshHandler {
 }
 
 impl FrostSshHandler {
+    /// Creates a new `russh` client handler bound to `(hostname, port)` and backed by `vault`.
     pub fn new(
         hostname: String,
         port: u16,
@@ -85,6 +122,7 @@ impl FrostSshHandler {
 impl client::Handler for FrostSshHandler {
     type Error = russh::Error;
 
+    /// Verifies the server's public key using Trust-On-First-Use (TOFU) against [`VaultService`].
     async fn check_server_key(
         &mut self,
         server_public_key: &PublicKeyOrCertificate,
@@ -95,12 +133,15 @@ impl client::Handler for FrostSshHandler {
         let settings = self.vault.get_settings();
         let known = self.vault.find_known_host(&self.hostname, self.port);
 
+        // Fast path: fingerprint matches our previously pinned key for this host:port.
         if let Some(ref existing) = known
             && existing.fingerprint_sha256 == fingerprint
         {
             return Ok(true);
         }
 
+        // Relaxed TOFU: auto-trust brand-new hosts only when strict checking is off.
+        // Key mismatches (known.is_some()) still fall through to explicit user approval.
         if !settings.strict_host_key_checking && known.is_none() {
             let _ = self
                 .vault
@@ -108,6 +149,7 @@ impl client::Handler for FrostSshHandler {
             return Ok(true);
         }
 
+        // Fail closed when no interactive approval callback is available.
         let Some(ref cb) = self.approval_callback else {
             return Ok(false);
         };
@@ -130,6 +172,8 @@ impl client::Handler for FrostSshHandler {
         Ok(approved)
     }
 
+    /// Accepts an incoming remote-forwarded TCP channel (`-R`) and bridges it to its configured
+    /// local host/port, rejecting connections on ports not registered in `remote_forwards`.
     async fn server_channel_open_forwarded_tcpip(
         &mut self,
         channel: Channel<Msg>,
@@ -161,6 +205,8 @@ impl client::Handler for FrostSshHandler {
             ));
         }
 
+        // Bridge the accepted SSH channel to the local destination asynchronously so the
+        // `russh` session event loop is never blocked by per-connection I/O.
         tokio::spawn(async move {
             let addr = format!("{}:{}", target.local_host, target.local_port);
             match TcpStream::connect(&addr).await {
@@ -182,6 +228,7 @@ impl client::Handler for FrostSshHandler {
         Ok(())
     }
 
+    /// Captures the disconnect cause into `disconnect_reason` for post-mortem transfer diagnostics.
     async fn disconnected(
         &mut self,
         reason: DisconnectReason<Self::Error>,
@@ -209,10 +256,12 @@ pub struct SshConnectionFactory {
 }
 
 impl SshConnectionFactory {
+    /// Creates a new connection factory backed by `vault`.
     pub fn new(vault: Arc<VaultService>) -> Self {
         Self { vault }
     }
 
+    /// Returns a reference to the underlying [`VaultService`].
     pub fn vault(&self) -> &Arc<VaultService> {
         &self.vault
     }
@@ -245,6 +294,10 @@ impl SshConnectionFactory {
     }
 
     /// Opens an authenticated `russh` session to `host`.
+    ///
+    /// # Errors
+    /// Returns an error if the hostname is blank, TCP/SSH handshake times out (20 s), host key
+    /// verification is rejected, stored secrets cannot be decrypted, or authentication fails.
     pub async fn connect(
         &self,
         host: &HostProfile,
@@ -265,6 +318,11 @@ impl SshConnectionFactory {
 
     /// Opens an authenticated `russh` session to `host`, populating `disconnect_reason`
     /// if the transport later disconnects with an error or remote `SSH_MSG_DISCONNECT`.
+    ///
+    /// # Errors
+    /// Returns an error if the hostname is blank, TCP/SSH handshake times out (20 s), host key
+    /// verification is rejected, required vault credentials/keys are missing or fail to unlock,
+    /// or the server rejects authentication.
     pub async fn connect_with_disconnect_reason(
         &self,
         host: &HostProfile,
@@ -279,7 +337,10 @@ impl SshConnectionFactory {
         }
 
         let mut config = client::Config::default();
+        // Disable inactivity disconnect so idle terminals and tunnels stay alive indefinitely;
+        // liveness is instead managed by explicit SSH keepalive probes below.
         config.inactivity_timeout = None;
+        // Generous per-channel message queue to absorb bursts of WindowAdjusted/Data packets.
         config.channel_buffer_size = 512;
         if host.keep_alive_seconds > 0 {
             config.keepalive_interval = Some(Duration::from_secs(u64::from(host.keep_alive_seconds)));
@@ -314,6 +375,7 @@ impl SshConnectionFactory {
                     anyhow!("No SSH key selected for this host. Configure an SSH key in host settings.")
                 })?;
                 let (private_pem, vault_passphrase) = self.vault.reveal_ssh_key(key_id)?;
+                // Prefer an interactively entered passphrase over a vault-stored one if both exist.
                 let effective_passphrase = runtime_creds
                     .and_then(|c| c.key_passphrase.as_deref())
                     .or(vault_passphrase.as_deref());
@@ -321,6 +383,8 @@ impl SshConnectionFactory {
                 let decoded = decode_secret_key(&private_pem, effective_passphrase)
                     .map_err(|e| anyhow!("Failed to unlock SSH private key: {e}"))?;
 
+                // For RSA keys, query RFC 8308 `server-sig-algs` so OpenSSH 8.8+ (which disables
+                // legacy SHA-1 `ssh-rsa` signatures) receives `rsa-sha2-512` / `rsa-sha2-256`.
                 let hash_alg = if matches!(decoded.algorithm(), russh::keys::Algorithm::Rsa { .. }) {
                     handle
                         .best_supported_rsa_hash()
@@ -378,6 +442,7 @@ impl SshConnectionFactory {
                         .await
                         .context("Keyboard-interactive authentication failed")?;
 
+                    // Bound prompt rounds to guard against misbehaving servers looping forever.
                     let mut attempts = 0;
                     loop {
                         match kbd {

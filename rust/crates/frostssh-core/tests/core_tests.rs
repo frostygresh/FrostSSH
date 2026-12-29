@@ -1,3 +1,7 @@
+//! Integration tests for `frostssh-core` vault persistence, DPAPI secret encryption, C# WinUI 3
+//! JSON schema compatibility, OpenSSH key generation/validation, POSIX `ls -la` parsing, remote
+//! path utilities, tunnel spec normalization, and terminal catalog completeness.
+
 use std::collections::HashSet;
 use std::fs;
 
@@ -9,6 +13,7 @@ use frostssh_core::{
 };
 use tempfile::TempDir;
 
+/// Verifies `WindowsDpapiProtector` encrypts into an opaque payload and decrypts losslessly.
 #[test]
 fn dpapi_protector_round_trips_secret_and_differs_from_plaintext() {
     let protector = WindowsDpapiProtector::new();
@@ -22,6 +27,8 @@ fn dpapi_protector_round_trips_secret_and_differs_from_plaintext() {
     assert_eq!(secret, round_trip);
 }
 
+/// Verifies vault persistence never leaks plaintext passwords, passphrases, or private keys to
+/// disk, emits PascalCase JSON keys compatible with the C# client, and round-trips across reloads.
 #[test]
 fn vault_persists_encrypted_secrets_never_plaintext_on_disk() {
     let tmp = TempDir::new().expect("tempdir");
@@ -81,6 +88,7 @@ fn vault_persists_encrypted_secrets_never_plaintext_on_disk() {
     assert_eq!(Some(plain_passphrase.to_string()), revealed_passphrase);
 }
 
+/// Verifies `VaultData` deserializes an exact PascalCase JSON payload produced by the C# WinUI 3 client.
 #[test]
 fn vault_deserializes_csharp_pascal_case_json() {
     let csharp_json = r#"{
@@ -150,6 +158,8 @@ fn vault_deserializes_csharp_pascal_case_json() {
     assert_eq!(data.settings.font_size, 15);
 }
 
+/// Verifies CRUD operations for hosts, tunnels, and TOFU known hosts, including cascade deletion
+/// of tunnels when their parent host is deleted.
 #[test]
 fn vault_crud_and_cascade_delete_works_for_hosts_tunnels_and_known_hosts() {
     let tmp = TempDir::new().expect("tempdir");
@@ -200,6 +210,8 @@ fn vault_crud_and_cascade_delete_works_for_hosts_tunnels_and_known_hosts() {
     assert!(vault.get_tunnels().is_empty());
 }
 
+/// Verifies unencrypted Ed25519, RSA, and ECDSA OpenSSH v1 keys decode cleanly in `russh` with
+/// matching SHA-256 fingerprints.
 #[test]
 fn keygen_unencrypted_keys_load_cleanly_in_russh() {
     let keygen = SshKeyGeneratorService::new();
@@ -229,6 +241,8 @@ fn keygen_unencrypted_keys_load_cleanly_in_russh() {
     }
 }
 
+/// Verifies bcrypt + AES-256-CTR passphrase-encrypted keys decrypt with the right passphrase and
+/// reject wrong or missing passphrases.
 #[test]
 fn keygen_passphrase_encrypted_keys_decrypt_and_reject_wrong_passphrase() {
     let keygen = SshKeyGeneratorService::new();
@@ -262,6 +276,8 @@ fn keygen_passphrase_encrypted_keys_decrypt_and_reject_wrong_passphrase() {
     }
 }
 
+/// Verifies POSIX `ls -la` parsing skips `.`/`..`/`total`, preserves spaces in filenames, strips
+/// symlink targets, and sorts directories before files.
 #[test]
 fn remote_ls_parser_parses_posix_ls_output_correctly() {
     let sample_output = "\
@@ -290,6 +306,7 @@ lrwxrwxrwx 1 user group   11 Mar  4 10:00 current -> releases/v2
     assert_eq!(entries[2].permissions, "-rw-r--r--");
 }
 
+/// Verifies `combine_remote_path` and `get_parent_remote_path` normalize root and nested paths.
 #[test]
 fn remote_path_helpers_handle_root_and_nested_paths() {
     assert_eq!(combine_remote_path("/var", "log"), "/var/log");
@@ -299,6 +316,8 @@ fn remote_path_helpers_handle_root_and_nested_paths() {
     assert_eq!(get_parent_remote_path("/"), "/");
 }
 
+/// Verifies `TunnelSpec::from_profile` maps Local, Remote (including `"*"` -> `"0.0.0.0"`), and
+/// Dynamic SOCKS5 profiles accurately.
 #[test]
 fn tunnel_spec_builds_all_three_forwarded_port_types() {
     let local = TunnelProfile {
@@ -352,6 +371,8 @@ fn tunnel_spec_builds_all_three_forwarded_port_types() {
     );
 }
 
+/// Verifies local SCP directory resolution uses a valid configured path and falls back to the
+/// user's home directory when unset, blank, or non-existent.
 #[test]
 fn resolve_default_local_directory_falls_back_to_home_or_uses_configured_folder() {
     let home = dirs::home_dir().expect("home dir");
@@ -367,6 +388,7 @@ fn resolve_default_local_directory_falls_back_to_home_or_uses_configured_folder(
     assert!(resolved.is_dir());
 }
 
+/// Verifies `TerminalTypeCatalog::COMMON_TYPES` includes all standard `TERM` identifiers.
 #[test]
 fn terminal_type_catalog_includes_common_terminal_types() {
     let names: HashSet<&str> = TerminalTypeCatalog::COMMON_TYPES

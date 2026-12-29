@@ -1,9 +1,20 @@
+//! About page view (`AboutPage.xaml` WinUI 3 counterpart).
+//!
+//! Displays FrostSSH branding, package version, GPL-3.0 licensing notice, a
+//! summary card of core capabilities, and the resolved path to the active
+//! Windows DPAPI encrypted vault file.
+
 use egui::RichText;
 
 use crate::app::FrostSshApp;
 use crate::theme::FluentTokens;
 use crate::ui_kit::{fluent_card, page_frame};
 
+/// Renders the About page inside the main content area.
+///
+/// The layout constrains content to a readable Fluent maximum width (`740` px)
+/// inside a vertical `egui::ScrollArea` so narrow windows scroll smoothly
+/// while wide windows stay cleanly aligned.
 pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
     let t = FluentTokens::for_ui(ui);
 
@@ -11,9 +22,11 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // Cap content width to match the Fluent Design reading column.
                 let max_w = ui.available_width().min(740.0);
                 ui.set_max_width(max_w);
 
+                // --- Branding Header (Logo, Version & License) ---
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 14.0;
                     if let Some(ref tex) = app.logo_texture {
@@ -45,7 +58,9 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
 
                 ui.add_space(18.0);
 
+                // --- Included Capabilities Card ---
                 fluent_card(ui, 18, |ui| {
+                    // Subtract horizontal card padding + stroke (38 px) so the card fills `max_w`.
                     ui.set_min_width(max_w - 38.0);
                     ui.label(
                         RichText::new("Included Capabilities")
@@ -73,6 +88,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                     }
                 });
 
+                // --- Active Vault Path Footer ---
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Vault file:").size(12.0).color(t.text_tertiary));

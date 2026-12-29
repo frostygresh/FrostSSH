@@ -1,3 +1,23 @@
+//! Top-level `eframe` application state machine, Tokio-to-UI event bridge, and action handlers.
+//!
+//! [`FrostSshApp`] coordinates all views, modals, and background SSH subsystems:
+//! - **Threading & polling model**: `egui` renders strictly on the main UI thread while
+//!   SSH terminals, SCP/SFTP transfers, and port-forwarding tunnels execute asynchronously
+//!   on the shared Tokio [`Runtime`]. Background tasks push updates over unbounded MPSC
+//!   channels and call `egui::Context::request_repaint`; `FrostSshApp::poll_background_events`
+//!   drains those channels non-blockingly at the start of every frame via `try_recv()`.
+//! - **Exit-confirmation interception**: When the user closes the OS window while any
+//!   terminal, SCP/SFTP session, or tunnel is active, `update()` issues
+//!   `egui::ViewportCommand::CancelClose` and displays an exit confirmation dialog before
+//!   setting `allow_close = true` and re-issuing `ViewportCommand::Close`.
+//! - **Modal borrow-checker pattern**: `FrostSshApp::render_active_modal` temporarily
+//!   moves `self.modal` out with `Option::take()` so `egui::Window::show` closures can
+//!   mutably edit form fields while still allowing follow-up calls on `&mut self` (such as
+//!   saving to `VaultService` or launching a session) after the closure finishes.
+//! - **`frostssh-core` integration**: Owns shared `Arc` handles to [`VaultService`],
+//!   [`SshConnectionFactory`], [`TunnelManagerService`], [`ScpTransferService`], and
+//!   [`SshKeyGeneratorService`].
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,133 +45,230 @@ use crate::theme::{FluentTokens, apply_app_theme, configure_terminal_fonts};
 use crate::ui_kit::{icons, nav_item};
 use crate::views;
 
+/// Top-level pages selectable from the Windows 11 `NavigationView` left sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavPage {
+    /// Saved SSH host inventory and quick-connect launcher.
     Hosts,
+    /// Multi-tab interactive SSH terminal workspace.
     Terminal,
+    /// Dual-pane local/remote SCP & SFTP file transfer browser.
     Scp,
+    /// Local (`-L`), remote (`-R`), and dynamic SOCKS5 (`-D`) SSH tunnel manager.
     Tunnels,
+    /// Encrypted SSH keys and stored password vault manager.
     Secrets,
+    /// Application appearance, terminal defaults, known hosts, and transfer preferences.
     Settings,
+    /// Version, build details, and licensing information.
     About,
 }
 
+/// Snapshot of a single local filesystem entry displayed in the left SCP browser pane.
 #[derive(Debug, Clone)]
 pub struct LocalFileItem {
+    /// Entry file or directory name (final path component).
     pub name: String,
+    /// Absolute local filesystem path.
     pub full_path: PathBuf,
+    /// `true` for subdirectories, `false` for regular files.
     pub is_directory: bool,
+    /// Human-readable size label (`"Folder"` or formatted byte count).
     pub size_display: String,
 }
 
+/// State for a single open interactive SSH terminal tab.
 pub struct TerminalTab {
+    /// Target host profile associated with this tab (saved or ad-hoc).
     pub host: HostProfile,
+    /// Cached ephemeral credentials supplied at connect time, reused on reconnect.
     pub runtime_creds: Option<RuntimeCredentials>,
+    /// Latest connection lifecycle state reported by `frostssh-core`.
     pub state: SessionConnectionState,
+    /// Human-readable status bar text (e.g. `"Connected to user@host:22"` or error).
     pub status_line: String,
+    /// Number of auto-started SSH tunnels currently attached to this terminal session.
     pub attached_tunnels: usize,
+    /// Per-tab font size override adjusted with `Ctrl++` / `Ctrl+-`, or `None` for global default.
     pub font_size_override: Option<u16>,
+    /// Async command handle used to send PTY input, resize notifications, and disconnect signals.
     pub handle: Option<TerminalSessionHandle>,
+    /// Unbounded channel receiving PTY output and lifecycle events from the Tokio SSH task.
     pub events_rx: Option<mpsc::UnboundedReceiver<TerminalEvent>>,
+    /// Pure-Rust VT100 terminal emulator widget rendering this tab's screen buffer.
     pub widget: TerminalEmulatorWidget,
 }
 
+/// Asynchronous events emitted by background Tokio SCP/SFTP tasks to the UI thread.
 pub enum ScpUiEvent {
+    /// Initial SSH/SFTP connection and home-directory listing completed.
     Connected {
+        /// Display name of the connected host.
         host_name: String,
+        /// Initial resolved remote working directory.
         remote_dir: String,
+        /// Whether the remote host supports the SFTP subsystem in addition to SCP.
         sftp_available: bool,
+        /// Directory entries in `remote_dir`.
         entries: Vec<RemoteFileEntry>,
     },
+    /// Remote SCP/SFTP session closed cleanly or dropped due to transport error.
     Disconnected,
+    /// Remote directory listing completed after navigation or refresh.
     RemoteListed {
+        /// Canonicalized remote directory path returned by `ScpTransferService`.
         remote_dir: String,
+        /// Entries inside `remote_dir`.
         entries: Vec<RemoteFileEntry>,
     },
+    /// Incremental byte-progress tick emitted during an active upload or download.
     Progress(TransferProgress),
+    /// Batch upload or download finished (or was cancelled by the user).
     TransferDone {
+        /// Final summary shown in the SCP status bar.
         status: String,
+        /// Whether to reload the local directory listing on completion.
         refresh_local: bool,
+        /// Whether to re-list the remote directory on completion.
         refresh_remote: bool,
     },
+    /// Remote metadata mutation (`mkdir`, `rename`, `chmod`, `delete`) finished.
     OperationDone {
+        /// Summary text shown in the SCP status bar.
         status: String,
+        /// Whether to refresh the remote file pane.
         refresh_remote: bool,
     },
+    /// Background SCP/SFTP operation failed; displayed both in status bar and modal alert.
     Error {
+        /// Modal dialog title.
         title: String,
+        /// Formatted error message.
         message: String,
     },
 }
 
+/// UI and background-service state for the dual-pane SCP/SFTP transfer workspace.
 pub struct ScpPaneState {
+    /// Shared async transfer service guarded by a Tokio mutex (one active operation at a time).
     pub service: Arc<tokio::sync::Mutex<ScpTransferService>>,
+    /// Currently chosen host profile in the SCP connection toolbar.
     pub selected_host_id: Option<Uuid>,
+    /// Active transfer protocol (`TransferProtocol::Scp` or `TransferProtocol::Sftp`).
     pub protocol: TransferProtocol,
+    /// Whether an SSH/SCP/SFTP connection is currently established.
     pub connected: bool,
+    /// Whether the connected server negotiated SFTP support.
     pub sftp_available: bool,
+    /// Display name of the currently connected remote host.
     pub connected_host_name: String,
+    /// Guards against overlapping connects, listings, transfers, or remote mutations.
     pub busy: bool,
+    /// Current local working directory shown in the left pane.
     pub local_dir: PathBuf,
+    /// Editable local path bar buffer synchronized with `local_dir`.
     pub local_path_input: String,
+    /// Last default local directory setting applied, used to detect settings changes.
     pub applied_default_local_dir: PathBuf,
+    /// Sorted local directory entries (folders first, then files).
     pub local_entries: Vec<LocalFileItem>,
+    /// Selected local entry paths in the left pane.
     pub selected_local: HashSet<PathBuf>,
+    /// Current remote working directory shown in the right pane.
     pub remote_dir: String,
+    /// Editable remote path bar buffer synchronized with `remote_dir`.
     pub remote_path_input: String,
+    /// Remote directory entries returned by `ScpTransferService`.
     pub remote_entries: Vec<RemoteFileEntry>,
+    /// Selected remote full paths in the right pane.
     pub selected_remote: HashSet<String>,
+    /// Primary status line rendered at the bottom of the SCP view.
     pub status_text: String,
+    /// Secondary transfer byte-count / percentage detail line.
     pub detail_text: String,
+    /// Normalized transfer progress bar fraction (`0.0..=1.0`).
     pub progress_fraction: f32,
+    /// Cooperative cancellation handle for the currently running upload/download, if any.
     pub transfer_cancel: Option<TransferCancelToken>,
+    /// In-flight drag payload when dragging local items onto the remote pane.
     pub drag_local: Option<Vec<LocalFileItem>>,
+    /// In-flight drag payload when dragging remote items onto the local pane.
     pub drag_remote: Option<Vec<RemoteFileEntry>>,
+    /// Sender cloned into spawned Tokio tasks to deliver [`ScpUiEvent`] messages to the UI.
     pub events_tx: mpsc::UnboundedSender<ScpUiEvent>,
+    /// Receiver drained non-blockingly each frame inside `FrostSshApp::poll_background_events`.
     pub events_rx: mpsc::UnboundedReceiver<ScpUiEvent>,
 }
 
+/// Main `eframe::App` state container for FrostSSH.
 pub struct FrostSshApp {
+    /// Shared multi-threaded Tokio runtime hosting all async SSH/SCP/tunnel tasks.
     pub rt: Arc<Runtime>,
+    /// Thread-safe encrypted vault storing hosts, credentials, keys, tunnels, known hosts, and settings.
     pub vault: Arc<VaultService>,
+    /// Factory constructing authenticated `russh` sessions with TOFU host-key verification.
     pub factory: Arc<SshConnectionFactory>,
+    /// Key generator and private-key parser/validator from `frostssh-core`.
     pub keygen: SshKeyGeneratorService,
+    /// Background SSH port-forwarding tunnel manager (`-L`, `-R`, `-D`).
     pub tunnel_manager: Arc<TunnelManagerService>,
 
+    /// Currently active left-sidebar navigation page.
     pub active_page: NavPage,
+    /// GPU texture handle for the bundled FrostSSH sidebar/about logo.
     pub logo_texture: Option<egui::TextureHandle>,
 
     // Hosts page state
+    /// Quick-connect bar hostname/IP input.
     pub quick_host: String,
+    /// Quick-connect bar SSH port input.
     pub quick_port: u16,
+    /// Quick-connect bar username input.
     pub quick_user: String,
+    /// Quick-connect bar `TERM` type input.
     pub quick_term: String,
+    /// Live search query filtering saved hosts by name, hostname, group, or notes.
     pub hosts_search: String,
 
-    // Secrets page Pivot tab (0 = SSH Keys, 1 = Passwords)
+    /// Secrets page Pivot tab index (`0` = SSH Keys, `1` = Passwords).
     pub secrets_tab: usize,
 
     // Terminal workspace
+    /// All open terminal tabs in tab-bar order.
     pub terminal_tabs: Vec<TerminalTab>,
+    /// Index into `terminal_tabs` of the currently focused terminal tab.
     pub active_terminal_idx: usize,
 
     // SCP / SFTP workspace
+    /// Dual-pane SCP/SFTP browser and transfer state.
     pub scp: ScpPaneState,
 
     // Modals & async prompts
+    /// Currently open workspace modal dialog, if any.
     pub modal: Option<ActiveModal>,
+    /// Whether the active-connections exit confirmation dialog is visible.
     pub show_exit_confirm: bool,
+    /// Set to `true` after the user confirms exit so the follow-up `Close` viewport command is not intercepted again.
     allow_close: bool,
+    /// Active runtime password/passphrase prompt, if a connection requires interactive secrets.
     pub pending_cred_prompt: Option<PendingCredentialPrompt>,
+    /// Active TOFU host-key approval prompt awaiting user decision.
     pub pending_host_key: Option<PendingHostKeyPrompt>,
+    /// Channel sender cloned into [`HostKeyApprovalCallback`] closures to forward prompts from Tokio.
     host_key_tx: mpsc::UnboundedSender<PendingHostKeyPrompt>,
+    /// Channel receiver polled on the UI thread for incoming TOFU prompts.
     host_key_rx: mpsc::UnboundedReceiver<PendingHostKeyPrompt>,
+    /// Channel sender used by background tasks (such as tunnel startup) to display modal error alerts.
     ui_notify_tx: mpsc::UnboundedSender<(String, String)>,
+    /// Channel receiver polled on the UI thread for background `(title, body)` alerts.
     ui_notify_rx: mpsc::UnboundedReceiver<(String, String)>,
+    /// Cached `egui::Context` handle cloned into async tasks to call `request_repaint()`.
     egui_ctx: Option<egui::Context>,
 }
 
 impl FrostSshApp {
+    /// Initializes theme, fonts, `frostssh-core` services, async channels, and the
+    /// default local SCP directory from persisted vault settings.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         rt: Arc<Runtime>,
@@ -234,6 +351,10 @@ impl FrostSshApp {
         app
     }
 
+    /// Returns `true` while any modal, confirmation dialog, or async SSH prompt is visible.
+    ///
+    /// Used by the terminal view to suppress keyboard forwarding to the remote PTY
+    /// while a dialog is capturing user input.
     pub fn has_blocking_modal(&self) -> bool {
         self.modal.is_some()
             || self.show_exit_confirm
@@ -241,7 +362,8 @@ impl FrostSshApp {
             || self.pending_host_key.is_some()
     }
 
-    /// Counts currently live SSH connections across terminals, SCP/SFTP, and tunnels.
+    /// Counts currently live SSH connections across terminals, SCP/SFTP, and tunnels,
+    /// returning `(active_terminals, scp_connected, active_tunnels)`.
     fn active_connection_counts(&self) -> (usize, bool, usize) {
         let active_terminals = self
             .terminal_tabs
@@ -258,11 +380,17 @@ impl FrostSshApp {
         (active_terminals, scp_connected, active_tunnels)
     }
 
+    /// Returns `true` if at least one terminal, SCP/SFTP session, or SSH tunnel is active.
     fn has_active_ssh_connections(&self) -> bool {
         let (terms, scp, tunnels) = self.active_connection_counts();
         terms > 0 || scp || tunnels > 0
     }
 
+    /// Renders the exit confirmation modal triggered when the user attempts to close
+    /// the window with active SSH connections.
+    ///
+    /// Confirming sets `allow_close = true` and re-sends `ViewportCommand::Close` so
+    /// the next frame's close check permits the native window to exit cleanly.
     fn render_exit_confirm_modal(&mut self, ctx: &egui::Context) {
         if !self.show_exit_confirm {
             return;
@@ -329,6 +457,7 @@ impl FrostSshApp {
         }
     }
 
+    /// Opens a centered informational/error [`ActiveModal::Message`] dialog.
     pub fn show_message(&mut self, title: &str, body: &str) {
         self.modal = Some(ActiveModal::Message {
             title: title.to_string(),
@@ -336,6 +465,11 @@ impl FrostSshApp {
         });
     }
 
+    /// Builds an async [`HostKeyApprovalCallback`] that bridges a background Tokio SSH
+    /// handshake to the main UI thread via `host_key_tx` + a per-prompt `oneshot` channel.
+    ///
+    /// Calls `ctx.request_repaint()` immediately after enqueuing so the TOFU dialog
+    /// appears without waiting for the next pointer/keyboard event.
     fn make_host_key_callback(&self) -> HostKeyApprovalCallback {
         let tx = self.host_key_tx.clone();
         let ctx = self.egui_ctx.clone();
@@ -363,6 +497,8 @@ impl FrostSshApp {
 
     // --- Terminal Operations ---
 
+    /// Initiates opening a terminal tab for `host`, prompting for runtime credentials
+    /// first if `SshConnectionFactory` determines a password or key passphrase is missing.
     pub fn request_open_terminal(&mut self, host: HostProfile) {
         let needs_pass = self.factory.needs_runtime_password(&host);
         let needs_key_pass = self.factory.needs_runtime_key_passphrase(&host);
@@ -380,6 +516,8 @@ impl FrostSshApp {
         self.open_terminal_with_creds(host, None);
     }
 
+    /// Spawns a new interactive SSH terminal session on the Tokio runtime, appends a
+    /// [`TerminalTab`], focuses it, and switches navigation to [`NavPage::Terminal`].
     fn open_terminal_with_creds(
         &mut self,
         host: HostProfile,
@@ -391,6 +529,7 @@ impl FrostSshApp {
         let rows = u32::from(widget.rows());
 
         let hk_cb = self.make_host_key_callback();
+        // `spawn_terminal_session` internally calls `tokio::spawn`, so enter the runtime context.
         let _guard = self.rt.enter();
         let (handle, events_rx) = spawn_terminal_session(
             host.clone(),
@@ -419,6 +558,8 @@ impl FrostSshApp {
         self.active_page = NavPage::Terminal;
     }
 
+    /// Disconnects any existing session on tab `idx` and spawns a fresh SSH session
+    /// using the tab's saved host profile, cached runtime credentials, and current widget grid size.
     pub fn reconnect_terminal_tab(&mut self, idx: usize) {
         if idx >= self.terminal_tabs.len() {
             return;
@@ -451,6 +592,7 @@ impl FrostSshApp {
         tab.status_line = "Reconnecting...".to_string();
     }
 
+    /// Disconnects and removes terminal tab `idx`, clamping `active_terminal_idx` in bounds.
     pub fn close_terminal_tab(&mut self, idx: usize) {
         if idx < self.terminal_tabs.len() {
             let tab = self.terminal_tabs.remove(idx);
@@ -466,6 +608,8 @@ impl FrostSshApp {
 
     // --- SCP / SFTP Operations ---
 
+    /// Switches to [`NavPage::Scp`], selects `host` and its preferred protocol, and either
+    /// prompts for missing runtime credentials or connects immediately.
     pub fn request_open_scp(&mut self, host: HostProfile) {
         self.active_page = NavPage::Scp;
         self.scp.selected_host_id = Some(host.id);
@@ -487,6 +631,8 @@ impl FrostSshApp {
         self.connect_scp_with_creds(host, None);
     }
 
+    /// Spawns a background Tokio task to connect `ScpTransferService` to `host` and
+    /// list its initial remote working directory, posting results via `scp.events_tx`.
     fn connect_scp_with_creds(
         &mut self,
         host: HostProfile,
@@ -547,6 +693,7 @@ impl FrostSshApp {
         });
     }
 
+    /// Disconnects the active SCP/SFTP session asynchronously and emits [`ScpUiEvent::Disconnected`].
     pub fn scp_disconnect(&mut self) {
         let service = self.scp.service.clone();
         let tx = self.scp.events_tx.clone();
@@ -561,6 +708,7 @@ impl FrostSshApp {
         });
     }
 
+    /// Lists remote directory `path` asynchronously if connected and not already busy.
     pub fn scp_list_remote(&mut self, path: String) {
         if !self.scp.connected || self.scp.busy {
             return;
@@ -594,6 +742,7 @@ impl FrostSshApp {
         });
     }
 
+    /// Signals cooperative cancellation on the currently running SCP/SFTP transfer, if any.
     pub fn scp_cancel_transfer(&mut self) {
         if let Some(ref cancel) = self.scp.transfer_cancel {
             cancel.cancel();
@@ -601,6 +750,8 @@ impl FrostSshApp {
         }
     }
 
+    /// Uploads a batch of local files and/or recursive directories to `scp.remote_dir`
+    /// using the selected transfer protocol, streaming progress events back to the UI.
     pub fn scp_upload_items(&mut self, items: Vec<LocalFileItem>) {
         if !self.scp.connected || self.scp.busy || items.is_empty() {
             return;
@@ -688,6 +839,8 @@ impl FrostSshApp {
         });
     }
 
+    /// Downloads a batch of remote files and/or recursive directories into `scp.local_dir`
+    /// using the selected transfer protocol, streaming progress events back to the UI.
     pub fn scp_download_items(&mut self, items: Vec<RemoteFileEntry>) {
         if !self.scp.connected || self.scp.busy || items.is_empty() {
             return;
@@ -776,6 +929,8 @@ impl FrostSshApp {
         });
     }
 
+    /// Synchronously enumerates local directory `path`, sorting folders before files
+    /// case-insensitively, and updates the left SCP browser pane state.
     pub fn load_local_directory(&mut self, path: PathBuf) {
         if !path.is_dir() {
             return;
@@ -825,6 +980,10 @@ impl FrostSshApp {
 
     // --- Tunnel Operations ---
 
+    /// Starts or stops `tunnel` depending on its live [`TunnelRunState`].
+    ///
+    /// Starting a stopped tunnel checks whether its associated [`HostProfile`] requires
+    /// interactive credentials and shows [`PendingCredentialPrompt`] when needed.
     pub fn toggle_tunnel(&mut self, tunnel: TunnelProfile) {
         let status = self.tunnel_manager.get_status(tunnel.id);
         if status.state == TunnelRunState::Running {
@@ -861,6 +1020,8 @@ impl FrostSshApp {
         self.start_tunnel_with_creds(tunnel, None);
     }
 
+    /// Spawns a background task to launch `tunnel` via [`TunnelManagerService`], routing
+    /// any startup failure to `ui_notify_tx` for display in a modal message dialog.
     fn start_tunnel_with_creds(
         &mut self,
         tunnel: TunnelProfile,
@@ -883,6 +1044,14 @@ impl FrostSshApp {
 
     // --- Frame Polling ---
 
+    /// Drains all Tokio-to-UI channels non-blockingly at the beginning of each `egui` frame:
+    /// 1. Pending TOFU host-key prompts (`host_key_rx`).
+    /// 2. Background error/status alerts (`ui_notify_rx`).
+    /// 3. Per-tab terminal PTY output & connection state events (`TerminalTab::events_rx`).
+    /// 4. SCP/SFTP listing, progress, and completion events (`scp.events_rx`).
+    ///
+    /// Schedules a 50ms timer repaint whenever any terminal, transfer, or tunnel is active
+    /// so UI updates stay smooth even when the window has no pointer/keyboard activity.
     fn poll_background_events(&mut self, ctx: &egui::Context) {
         // Poll incoming TOFU host key approval prompts
         if self.pending_host_key.is_none()
@@ -1043,6 +1212,7 @@ impl FrostSshApp {
             }
         }
 
+        // Defer local/remote directory refreshes until after `events_rx` borrow ends.
         if refresh_local_after {
             let dir = self.scp.local_dir.clone();
             self.load_local_directory(dir);
@@ -1051,6 +1221,7 @@ impl FrostSshApp {
             self.scp_list_remote(rdir);
         }
 
+        // Keep frames ticking at ~20 FPS while background SSH activity is live.
         if any_terminal_active || self.scp.busy || self.tunnel_manager.active_count() > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -1058,7 +1229,15 @@ impl FrostSshApp {
 
     // --- Modal Renderer & Dispatch ---
 
+    /// Renders whichever [`ActiveModal`] is currently open and dispatches its submit/save
+    /// action upon confirmation.
+    ///
+    /// Uses `Option::take()` to temporarily detach `self.modal` from `self`: this lets
+    /// `egui::Window::show` closures mutably borrow form state while still allowing
+    /// vault writes, session launches, and follow-up message dialogs on `&mut self`
+    /// immediately after the window closure returns.
     fn render_active_modal(&mut self, ctx: &egui::Context) {
+        // Temporarily take ownership of `modal` to satisfy Rust's borrow checker inside `egui` closures.
         let Some(mut modal) = self.modal.take() else {
             return;
         };
@@ -1841,6 +2020,7 @@ impl FrostSshApp {
             }
         }
 
+        // Re-insert the modal if it stays open, or replace it with a follow-up alert.
         if let Some((title, body)) = follow_up_msg {
             self.show_message(&title, &body);
         } else if keep_open {
@@ -1848,6 +2028,8 @@ impl FrostSshApp {
         }
     }
 
+    /// Executes a confirmed destructive action emitted by [`ActiveModal::Confirm`],
+    /// updating the vault, local filesystem, or connected remote host accordingly.
     fn execute_confirm_action(&mut self, action: ConfirmAction) {
         match action {
             ConfirmAction::DeleteHost(id) => {
@@ -1918,6 +2100,8 @@ impl FrostSshApp {
         }
     }
 
+    /// Executes a submitted single-line input action emitted by [`ActiveModal::TextInput`]
+    /// (local/remote folder creation, rename, or remote POSIX `chmod`).
     fn execute_text_action(&mut self, action: TextInputAction, value: String) -> anyhow::Result<()> {
         match action {
             TextInputAction::NewLocalFolder => {
@@ -2024,11 +2208,17 @@ impl FrostSshApp {
 }
 
 impl eframe::App for FrostSshApp {
+    /// Per-frame `egui` update loop: polls Tokio channels, guards window close against
+    /// active SSH sessions, renders the Windows 11 sidebar + active page, and overlays
+    /// global modals (workspace dialog, credential prompt, TOFU prompt, exit confirmation).
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.egui_ctx = Some(ctx.clone());
         self.poll_background_events(ctx);
 
-        // Intercept window close when any SSH connection is active
+        // Intercept OS window close requests while any SSH connection is active:
+        // cancel the pending close via `ViewportCommand::CancelClose` and display the
+        // confirmation modal. Once the user confirms, `allow_close` becomes `true` and
+        // the modal re-emits `ViewportCommand::Close`, bypassing this guard.
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             if self.has_active_ssh_connections() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -2156,6 +2346,8 @@ impl eframe::App for FrostSshApp {
         self.render_exit_confirm_modal(ctx);
     }
 
+    /// Gracefully disconnects all open terminal sessions, the SCP/SFTP transport, and
+    /// every active SSH port-forwarding tunnel before the process exits.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         for tab in self.terminal_tabs.drain(..) {
             if let Some(handle) = tab.handle {
@@ -2163,6 +2355,7 @@ impl eframe::App for FrostSshApp {
             }
         }
 
+        // Block on the shared Tokio runtime briefly so remote SSH channels receive clean disconnects.
         let scp = self.scp.service.clone();
         let tm = self.tunnel_manager.clone();
         self.rt.block_on(async move {
@@ -2175,16 +2368,19 @@ impl eframe::App for FrostSshApp {
 
 // --- OS Utility Helpers ---
 
+/// Copies `text` to the system clipboard using `arboard`, silently ignoring clipboard errors.
 pub fn copy_to_clipboard(text: &str) {
     if let Ok(mut cb) = arboard::Clipboard::new() {
         let _ = cb.set_text(text.to_string());
     }
 }
 
+/// Reads plain text from the system clipboard via `arboard`, returning `None` if unavailable.
 pub fn paste_from_clipboard() -> Option<String> {
     arboard::Clipboard::new().ok()?.get_text().ok()
 }
 
+/// Opens a local file or directory with the operating system's default application.
 pub fn open_local_file(path: &Path) {
     #[cfg(windows)]
     {
@@ -2198,6 +2394,8 @@ pub fn open_local_file(path: &Path) {
     }
 }
 
+/// Opens the platform file manager with `path` highlighted (Windows Explorer `/select,`
+/// on Windows, or the parent directory via `xdg-open` on Unix).
 pub fn reveal_in_explorer(path: &Path) {
     #[cfg(windows)]
     {
@@ -2213,6 +2411,11 @@ pub fn reveal_in_explorer(path: &Path) {
     }
 }
 
+/// Prompts the user to pick a target directory and writes both `<safe_name>` (private key)
+/// and `<safe_name>.pub` (OpenSSH public key) to disk.
+///
+/// Sanitizes Windows-invalid filename characters before writing and returns a user-facing
+/// status summary, or `None` if the folder picker was cancelled.
 pub fn export_key_pair_to_disk(
     suggested_name: &str,
     private_pem: &str,
@@ -2247,6 +2450,7 @@ pub fn export_key_pair_to_disk(
     ))
 }
 
+/// Decodes the embedded application PNG logo and uploads it as an `egui` GPU texture.
 fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let bytes = include_bytes!("../../../../FrostSSH/Assets/Square150x150Logo.scale-200.png");
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();

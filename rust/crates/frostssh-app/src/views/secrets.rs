@@ -1,3 +1,10 @@
+//! Secrets & SSH Keys page view (`SecretsPage.xaml` WinUI 3 counterpart).
+//!
+//! Displays a Windows DPAPI encryption status `InfoBar` banner followed by a
+//! two-tab WinUI 3 `Pivot` control (`SSH Keys` vs. `Passwords`) for generating,
+//! importing, exporting, copying, editing, and deleting vault-encrypted
+//! credentials.
+
 use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Stroke};
 use frostssh_core::{StoredCredential, StoredSshKey};
 
@@ -11,17 +18,25 @@ use crate::ui_kit::{
     page_frame, page_header, pivot_tab, standard_button,
 };
 
+/// Renders the Secrets & SSH Keys management page.
+///
+/// Switches between the `SSH Keys` (`app.secrets_tab == 0`) and `Passwords`
+/// (`app.secrets_tab == 1`) Pivot tabs. Destructive and file-export actions are
+/// deferred until after the page frame finishes so vault reads and modal state
+/// updates never conflict.
 pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
     let t = FluentTokens::for_ui(ui);
     let keys = app.vault.get_ssh_keys();
     let creds = app.vault.get_credentials();
 
+    // Deferred card actions applied after the Pivot content renders.
     let mut delete_key: Option<StoredSshKey> = None;
     let mut export_key: Option<StoredSshKey> = None;
     let mut edit_cred: Option<StoredCredential> = None;
     let mut delete_cred: Option<StoredCredential> = None;
 
     page_frame(ui, |ui| {
+        // --- Page Header ---
         page_header(
             ui,
             "Secrets & SSH Keys",
@@ -43,7 +58,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
 
         ui.add_space(14.0);
 
-        // WinUI 3 Pivot Tabs (SSH Keys | Passwords)
+        // --- WinUI 3 Pivot Tabs (0 = SSH Keys, 1 = Passwords) ---
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
             if pivot_tab(ui, app.secrets_tab == 0, &format!("SSH Keys ({})", keys.len())).clicked() {
@@ -277,6 +292,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                                 {
                                                     edit_cred = Some(cred.clone());
                                                 }
+                                                // Decrypt on demand via DPAPI only when the user clicks Copy.
                                                 if standard_button(
                                                     ui,
                                                     Some(icons::COPY),
@@ -307,6 +323,8 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
         }
     });
 
+    // --- Apply Deferred Key & Credential Actions ---
+    // Export decrypts the private key PEM on demand and writes both private/public files.
     if let Some(key) = export_key {
         match app.vault.reveal_ssh_key(key.id) {
             Ok((priv_pem, _)) => {

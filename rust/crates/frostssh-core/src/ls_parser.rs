@@ -1,31 +1,48 @@
+//! POSIX `ls -la` output parser, remote path helpers, and file-transfer UI utilities.
+//!
+//! When an SSH server permits shell/exec commands and SCP but disables the SFTP subsystem,
+//! [`crate::scp_sftp::ScpTransferService`] executes `LC_ALL=C ls -la <dir>` and feeds stdout to
+//! [`parse_remote_ls`]. This module also hosts shared POSIX path manipulation, single-quote shell
+//! escaping, local directory resolution, and human-readable byte-size formatting.
+
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use regex::Regex;
 
-/// Represents a single file or directory item on a remote SSH host.
+/// Represents a single file, symlink, or directory item on a remote SSH host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteFileEntry {
+    /// Entry base name (with symlink ` -> target` suffixes stripped).
     pub name: String,
+    /// Absolute POSIX path on the remote host.
     pub full_path: String,
+    /// `true` when the entry is a directory (`d` file type in `ls` or SFTP directory metadata).
     pub is_directory: bool,
+    /// File size in bytes.
     pub size_bytes: u64,
+    /// Last modification timestamp in UTC when parseable from SFTP or ISO-8601 `ls` output.
     pub modified_at: Option<DateTime<Utc>>,
+    /// 10-character Unix mode string (e.g., `"-rw-r--r--"` or `"drwxr-xr-x"`).
     pub permissions: String,
 }
 
 /// Progress update reported while uploading or downloading a file over SCP or SFTP.
 #[derive(Debug, Clone)]
 pub struct TransferProgress {
+    /// Base name of the file currently being transferred.
     pub file_name: String,
+    /// Cumulative payload bytes transferred so far.
     pub bytes_transferred: u64,
+    /// Expected total file size in bytes.
     pub total_bytes: u64,
+    /// `true` for local-to-remote uploads, `false` for remote-to-local downloads.
     pub is_upload: bool,
 }
 
 impl TransferProgress {
-    /// Completion percentage clamped to `[0.0, 100.0]`.
+    /// Returns the completion percentage clamped to `[0.0, 100.0]` (`0.0` when `total_bytes == 0`).
     pub fn percentage(&self) -> f64 {
         if self.total_bytes > 0 {
             ((self.bytes_transferred as f64 / self.total_bytes as f64) * 100.0).clamp(0.0, 100.0)
@@ -37,9 +54,18 @@ impl TransferProgress {
 
 /// Parses POSIX `ls -la` output as a fallback when a server allows SSH + SCP
 /// but disables the SFTP subsystem.
+///
+/// Handles both traditional `Mon DD HH:MM` / `Mon DD YYYY` timestamps and ISO-8601
+/// `YYYY-MM-DD HH:MM[:SS]` formats, preserves filenames containing spaces, strips ` -> <target>`
+/// symlink suffixes, filters out `.` and `..`, and sorts directories before files (case-insensitive).
 pub fn parse_remote_ls(output: &str, parent_path: &str) -> Vec<RemoteFileEntry> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
+        // Capture groups:
+        // 1: 10-char Unix permissions (optional trailing '+' ACL indicator ignored)
+        // 2: file size in bytes
+        // 3: POSIX ("Jan 10 12:30" / "Jan 10 2025") or ISO ("2025-01-10 12:30[:00]") timestamp
+        // 4: remainder of line — preserves filenames with embedded spaces and symlink targets
         Regex::new(
             r"^([\-dlcbps][rwxstST\-]{9})\+?\s+\d+\s+\S+\s+\S+\s+(\d+)\s+([A-Z][a-z]{2}\s+\d{1,2}\s+(?:\d{2}:\d{2}|\d{4})|\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)\s+([^\r\n]+)$",
         )
@@ -76,6 +102,7 @@ pub fn parse_remote_ls(output: &str, parent_path: &str) -> Vec<RemoteFileEntry> 
             continue;
         }
 
+        // For symbolic links ("link_name -> target/path"), keep only the link name itself.
         if let Some(arrow_idx) = name.find(" -> ")
             && arrow_idx > 0
         {
@@ -104,6 +131,7 @@ pub fn parse_remote_ls(output: &str, parent_path: &str) -> Vec<RemoteFileEntry> 
         });
     }
 
+    // Display directories first, then sort alphabetically (case-insensitive) within each group.
     entries.sort_by(|a, b| {
         b.is_directory
             .cmp(&a.is_directory)
@@ -113,6 +141,7 @@ pub fn parse_remote_ls(output: &str, parent_path: &str) -> Vec<RemoteFileEntry> 
     entries
 }
 
+/// Joins a remote POSIX directory `dir` and child `name`, avoiding duplicate `/` separators.
 pub fn combine_remote_path(dir: &str, name: &str) -> String {
     let trimmed = dir.trim_end_matches('/');
     if trimmed.is_empty() {
@@ -122,6 +151,7 @@ pub fn combine_remote_path(dir: &str, name: &str) -> String {
     }
 }
 
+/// Returns the parent POSIX directory of `path`, clamping at `"/"` for root or top-level paths.
 pub fn get_parent_remote_path(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() || trimmed == "/" {
@@ -133,12 +163,17 @@ pub fn get_parent_remote_path(path: &str) -> String {
     }
 }
 
+/// Wraps `value` in POSIX single quotes, escaping embedded single quotes as `'\''`.
+///
+/// Safe for passing arbitrary filenames/paths to remote `/bin/sh` commands (`scp`, `ls`, `mkdir`,
+/// `mv`, `rm`, `chmod`) without risk of shell metacharacter expansion.
 pub fn escape_posix_arg(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// Resolves the initial local directory for SCP: uses `configured_path` if valid and existing,
-/// otherwise falls back to the current user's home folder.
+/// Resolves the initial local directory for SCP/SFTP browsing: uses `configured_path` if it is
+/// non-empty and points to an existing directory, otherwise falls back to the current user's home
+/// folder (or the platform filesystem root).
 pub fn resolve_default_local_directory(configured_path: Option<&str>) -> PathBuf {
     if let Some(raw) = configured_path {
         let trimmed = raw.trim();
@@ -168,6 +203,8 @@ pub fn resolve_default_local_directory(configured_path: Option<&str>) -> PathBuf
     }
 }
 
+/// Removes the Windows extended-length verbatim path prefix (`\\?\`) produced by
+/// `std::fs::canonicalize` so paths render cleanly in the local directory breadcrumb UI.
 fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
@@ -180,6 +217,7 @@ fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
+/// Formats a byte count into a human-readable binary-unit string (`B`, `KB`, `MB`, `GB`, `TB`).
 pub fn format_file_size(bytes: u64) -> String {
     const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
     let mut size = bytes as f64;

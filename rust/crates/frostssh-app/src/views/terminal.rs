@@ -1,3 +1,15 @@
+//! Multi-tabbed SSH Terminal page view (`TerminalPage.xaml` and
+//! `SshTerminalControl.xaml` WinUI 3 counterparts).
+//!
+//! Renders three stacked bands:
+//! 1. A Fluent `TabView`-style tab strip with per-tab connection status dots,
+//!    close buttons, and a `+` quick-session launcher.
+//! 2. A compact session toolbar displaying live connection status, `TERM` type,
+//!    terminal dimensions (`cols×rows`), attached tunnel count, and quick actions
+//!    (Disconnect/Reconnect, font zoom, Clear, Ctrl+C, Copy, Paste, and SCP).
+//! 3. The interactive VT100/ANSI terminal canvas, which handles keyboard input,
+//!    clipboard shortcuts, resize notifications, and per-tab font zoom overrides.
+
 use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2};
 use frostssh_core::SessionConnectionState;
 
@@ -11,12 +23,20 @@ use crate::ui_kit::{
     status_dot,
 };
 
+/// Renders the Terminal workspace including the tab strip, active session
+/// toolbar, and terminal emulator canvas.
+///
+/// Tab switches, closures, and toolbar commands are captured into local flags
+/// during UI layout and applied immediately afterward so immutable borrows of
+/// `app.terminal_tabs` do not conflict with mutations.
 pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
     let t = FluentTokens::for_ui(ui);
     let settings = app.vault.get_settings();
+    // Suppress terminal keyboard capture while any blocking modal dialog is visible.
     let has_modal = app.has_blocking_modal();
 
     // --- Fluent TabView Strip ---
+    // Defer selection/close mutations until after iterating `app.terminal_tabs`.
     let mut close_idx: Option<usize> = None;
     let mut new_active_idx: Option<usize> = None;
 
@@ -52,6 +72,8 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                         Stroke::NONE
                     };
 
+                    // Round only the top corners (nw/ne) so the active tab visually merges
+                    // with the session toolbar card directly below it.
                     Frame::NONE
                         .fill(tab_bg)
                         .stroke(tab_stroke)
@@ -94,6 +116,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                     new_active_idx = Some(idx);
                                 }
 
+                                // Custom-painted compact close ('X') hitbox inside the tab header.
                                 let (x_rect, x_resp) =
                                     ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
                                 if x_resp.hovered() {
@@ -130,6 +153,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
         app.close_terminal_tab(idx);
     }
 
+    // --- Empty State (no open tabs) ---
     if app.terminal_tabs.is_empty() {
         if empty_state(
             ui,
@@ -145,11 +169,13 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
         return;
     }
 
+    // Clamp active index in case a tab was closed on this or a previous frame.
     let active_idx = app
         .active_terminal_idx
         .min(app.terminal_tabs.len().saturating_sub(1));
     app.active_terminal_idx = active_idx;
 
+    // Deferred session toolbar actions (applied after dropping the immutable `tab` borrow).
     let mut want_reconnect = false;
     let mut want_disconnect = false;
     let mut want_open_scp = false;
@@ -208,6 +234,8 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                             .color(t.text_secondary),
                     );
 
+                    // Right-aligned toolbar controls (right-to-left order: Disconnect/Reconnect
+                    // sits at the far right edge, followed leftward by Zoom, Clear, Ctrl+C, Copy, Paste, SCP).
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
 
@@ -285,6 +313,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
             });
     }
 
+    // --- Apply Deferred Toolbar Actions ---
     if want_open_scp {
         let host = app.terminal_tabs[active_idx].host.clone();
         app.request_open_scp(host);
@@ -329,6 +358,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
     // --- Terminal Canvas ---
     let palette = TerminalPalette::by_name(&settings.terminal_theme);
     let tab = &mut app.terminal_tabs[active_idx];
+    // Per-tab zoom override takes precedence over the global Settings font size.
     let effective_font = tab.font_size_override.unwrap_or(settings.font_size);
 
     Frame::NONE
@@ -343,12 +373,14 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                 !has_modal,
             );
 
+            // Forward raw keystrokes / escape sequences to the live SSH PTY channel.
             if !widget_out.input_bytes.is_empty()
                 && let Some(ref handle) = tab.handle
             {
                 handle.send_input(widget_out.input_bytes);
             }
 
+            // Propagate terminal grid dimension changes to the remote PTY (window-change).
             if let Some((cols, rows)) = widget_out.resized
                 && let Some(ref handle) = tab.handle
             {
@@ -366,6 +398,8 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                 handle.send_input(text.into_bytes());
             }
 
+            // Combine toolbar zoom button clicks and keyboard Ctrl++/Ctrl+- deltas,
+            // clamping the per-tab override to the supported 9..=28 px range.
             let total_delta = font_delta + widget_out.font_size_delta;
             if total_delta != 0 {
                 let next = (i32::from(effective_font) + i32::from(total_delta)).clamp(9, 28) as u16;

@@ -1,3 +1,15 @@
+//! Modal dialog state machines, async prompt bridges, and reusable editor form builders.
+//!
+//! This module separates modal data/rendering primitives from the central dispatch
+//! loop in [`crate::app::FrostSshApp`]. It covers three categories of dialogs:
+//! - **Async SSH handshake prompts**: [`PendingHostKeyPrompt`] (TOFU host-key
+//!   verification bridged from Tokio back to the UI via a `oneshot::Sender<bool>`)
+//!   and [`PendingCredentialPrompt`] (interactive password / key-passphrase entry).
+//! - **Workspace CRUD and utility dialogs**: [`ActiveModal`], [`ConfirmAction`],
+//!   [`TextInputAction`], and the form state structs for hosts, credentials, SSH
+//!   key generation/import, tunnels, and quick terminal sessions.
+//! - **Shared form widgets**: [`term_selector_ui`] and [`render_host_editor_fields`].
+
 use frostssh_core::{
     AuthMethodType, HostKeyPromptInfo, HostProfile, RuntimeCredentials, SshKeyAlgorithm,
     StoredCredential, StoredSshKey, TerminalTypeCatalog, TransferProtocol, TunnelProfile,
@@ -9,94 +21,169 @@ use uuid::Uuid;
 use crate::theme::{STATUS_ORANGE, STATUS_RED};
 
 /// Pending TOFU host key approval request awaiting user confirmation in the UI.
+///
+/// Sent over an unbounded channel from a background Tokio SSH handshake task
+/// (via [`frostssh_core::HostKeyApprovalCallback`]). The SSH connection remains
+/// suspended until the UI resolves [`Self::responder`] with `true` (trust & pin)
+/// or `false` (reject).
 pub struct PendingHostKeyPrompt {
+    /// Host, algorithm, SHA-256 fingerprint, and mismatch details reported by `frostssh-core`.
     pub info: HostKeyPromptInfo,
+    /// One-shot channel completing the suspended SSH handshake callback.
     pub responder: oneshot::Sender<bool>,
 }
 
 /// Pending runtime credential prompt (password and/or SSH key passphrase).
+///
+/// Shown before spawning an SSH terminal, SCP/SFTP session, or port-forwarding
+/// tunnel whenever [`frostssh_core::SshConnectionFactory`] indicates that the
+/// target host requires a secret not stored in the encrypted vault.
 pub struct PendingCredentialPrompt {
+    /// Host profile currently being authenticated against.
     pub host: HostProfile,
+    /// Whether the user must supply an SSH login password.
     pub needs_password: bool,
+    /// Whether the user must supply a passphrase to decrypt the selected private key.
     pub needs_key_passphrase: bool,
+    /// Ephemeral password buffer bound to the masked `TextEdit`.
     pub password_input: String,
+    /// Ephemeral key-passphrase buffer bound to the masked `TextEdit`.
     pub passphrase_input: String,
+    /// Operation to resume once the user submits credentials.
     pub target: CredentialPromptTarget,
 }
 
+/// Identifies which SSH subsystem initiated a [`PendingCredentialPrompt`].
 #[derive(Debug, Clone)]
 pub enum CredentialPromptTarget {
+    /// Open a new interactive terminal tab to the host.
     OpenTerminal,
+    /// Connect the dual-pane SCP/SFTP browser to the host.
     ConnectScp,
+    /// Start the specified SSH port-forwarding tunnel through the host.
     StartTunnel(TunnelProfile),
 }
 
 /// Active modal dialog state rendered above the main workspace.
+///
+/// Only one [`ActiveModal`] is active at a time in [`crate::app::FrostSshApp::modal`].
 pub enum ActiveModal {
+    /// Simple informational or error alert dialog with OK and Copy buttons.
     Message {
+        /// Window title displayed in the dialog header.
         title: String,
+        /// Wrapped message text (also copied verbatim when clicking Copy).
         body: String,
     },
+    /// Destructive or irreversible action confirmation dialog.
     Confirm {
+        /// Window title displayed in the dialog header.
         title: String,
+        /// Explanation of what will be deleted or cleared.
         body: String,
+        /// Label for the primary confirmation button (e.g. `"Delete"`).
         confirm_label: String,
+        /// Deferred action dispatched upon confirmation.
         action: ConfirmAction,
     },
+    /// Single-line text input dialog (folder creation, rename, `chmod`).
     TextInput {
+        /// Window title displayed in the dialog header.
         title: String,
+        /// Prompt label shown above the input field.
         label: String,
+        /// Editable input value initialized by the caller.
         value: String,
+        /// Deferred action dispatched when submitted with a non-empty value.
         action: TextInputAction,
     },
+    /// Create or edit a saved [`HostProfile`].
     HostEditor(HostEditorState),
+    /// Create or edit a vault [`StoredCredential`].
     CredentialEditor(CredentialEditorState),
+    /// Generate a new Ed25519 / RSA / ECDSA SSH key pair.
     KeyGenerator(KeyGeneratorState),
+    /// Import an existing PEM / OpenSSH / PKCS#8 / PuTTY PPK private key into the vault.
     ImportKey(ImportKeyState),
+    /// Create or edit a saved [`TunnelProfile`].
     TunnelEditor(TunnelEditorState),
+    /// Ad-hoc or saved-host quick terminal launcher from the Terminal view.
     QuickSession(QuickSessionState),
 }
 
+/// Deferred destructive or batch action confirmed through [`ActiveModal::Confirm`].
 #[derive(Debug, Clone)]
 pub enum ConfirmAction {
+    /// Delete a saved SSH host profile from the vault by UUID.
     DeleteHost(Uuid),
+    /// Delete a stored password credential from the vault by UUID.
     DeleteCredential(Uuid),
+    /// Delete a stored SSH key pair from the vault by UUID.
     DeleteSshKey(Uuid),
+    /// Stop (if running) and delete a saved SSH tunnel profile by UUID.
     DeleteTunnel(Uuid),
+    /// Wipe all pinned TOFU fingerprints from the vault's known-hosts table.
     ClearKnownHosts,
+    /// Permanently delete one or more local files/directories in the SCP browser.
     DeleteLocalPaths(Vec<std::path::PathBuf>),
+    /// Permanently delete one or more remote entries on the connected SCP/SFTP host.
     DeleteRemoteEntries(Vec<frostssh_core::RemoteFileEntry>),
 }
 
+/// Deferred filesystem action submitted through [`ActiveModal::TextInput`].
 #[derive(Debug, Clone)]
 pub enum TextInputAction {
+    /// Create a new subdirectory inside the current local SCP directory.
     NewLocalFolder,
+    /// Rename the specified local file or directory within its parent folder.
     RenameLocal(std::path::PathBuf),
+    /// Create a new subdirectory inside the current remote SCP/SFTP directory.
     NewRemoteFolder,
+    /// Rename the specified remote file or directory in place.
     RenameRemote(frostssh_core::RemoteFileEntry),
+    /// Change POSIX permissions (e.g. `0644`, `0755`) on the specified remote entry.
     ChmodRemote(frostssh_core::RemoteFileEntry),
 }
 
+/// Mutable form state for creating or editing a [`HostProfile`].
 pub struct HostEditorState {
+    /// Existing host UUID when editing, or `None` when creating a new host.
     pub existing_id: Option<Uuid>,
+    /// Friendly display label shown in host lists and terminal tabs.
     pub name: String,
+    /// Logical group/tag name used for filtering and badge display.
     pub group: String,
+    /// Target DNS hostname or IP address.
     pub hostname: String,
+    /// Target SSH TCP port (`1..=65535`).
     pub port: u16,
+    /// Remote SSH login username.
     pub username: String,
+    /// Selected authentication strategy (vault password, vault key, or interactive prompt).
     pub auth_method: AuthMethodType,
+    /// Linked vault password credential ID when `auth_method == AuthMethodType::Password`.
     pub credential_id: Option<Uuid>,
+    /// Linked vault SSH key ID when `auth_method == AuthMethodType::PrivateKey`.
     pub ssh_key_id: Option<Uuid>,
+    /// Remote PTY `TERM` identifier (e.g. `xterm-256color`).
     pub terminal_type: String,
+    /// Preferred file transfer backend (`SCP` or `SFTP`).
     pub transfer_protocol: TransferProtocol,
+    /// SSH keep-alive interval in seconds (`0` disables keep-alive probes).
     pub keep_alive_seconds: u32,
+    /// Optional command automatically written to the PTY after login.
     pub startup_command: String,
+    /// Free-form notes persisted with the host profile.
     pub notes: String,
+    /// Original creation timestamp preserved across edits.
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// Most recent successful connection timestamp preserved across edits.
     pub last_connected_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl HostEditorState {
+    /// Initializes editor state from an existing [`HostProfile`], or populates defaults
+    /// from application settings when `existing` is `None`.
     pub fn from_existing(existing: Option<&HostProfile>, default_term: &str, default_proto: TransferProtocol, default_keep_alive: u32) -> Self {
         if let Some(h) = existing {
             Self {
@@ -140,21 +227,31 @@ impl HostEditorState {
     }
 }
 
+/// Mutable form state for creating or updating a vault [`StoredCredential`].
 pub struct CredentialEditorState {
+    /// Existing credential UUID when editing, or `None` when creating a new entry.
     pub existing_id: Option<Uuid>,
+    /// Display name for the credential in pickers and the Secrets view.
     pub name: String,
+    /// Optional default username associated with this password.
     pub username: String,
+    /// Plaintext password buffer (left blank on edit to preserve the existing encrypted secret).
     pub password: String,
+    /// Optional user notes stored with the credential.
     pub notes: String,
 }
 
 impl CredentialEditorState {
+    /// Builds form state from an existing [`StoredCredential`] without pre-populating
+    /// its decrypted secret, or returns blank inputs for a new credential.
     pub fn from_existing(existing: Option<&StoredCredential>) -> Self {
         if let Some(c) = existing {
             Self {
                 existing_id: Some(c.id),
                 name: c.name.clone(),
                 username: c.username.clone(),
+                // Intentionally blank so editing metadata does not expose or overwrite
+                // the existing encrypted password unless the user enters a replacement.
                 password: String::new(),
                 notes: c.notes.clone(),
             }
@@ -170,12 +267,19 @@ impl CredentialEditorState {
     }
 }
 
+/// Mutable form state for the SSH key-pair generator dialog.
 pub struct KeyGeneratorState {
+    /// Vault display name and suggested filename when exporting to disk.
     pub name: String,
+    /// Cryptographic algorithm (`Ed25519`, `Rsa4096`, `EcdsaP256`, etc.).
     pub algorithm: SshKeyAlgorithm,
+    /// OpenSSH public-key comment suffix (defaults to `<user>@<host>`).
     pub comment: String,
+    /// Optional encryption passphrase for the generated private key.
     pub passphrase: String,
+    /// Whether to also persist the encrypted passphrase inside the FrostSSH DPAPI vault.
     pub save_passphrase: bool,
+    /// Whether to prompt for a folder and export private + `.pub` files after generation.
     pub export_to_disk: bool,
 }
 
@@ -199,10 +303,15 @@ impl Default for KeyGeneratorState {
     }
 }
 
+/// Mutable form state for importing an existing private key into the vault.
 pub struct ImportKeyState {
+    /// Friendly name stored in the vault (auto-filled from filename or algorithm if blank).
     pub name: String,
+    /// Raw private key text (OpenSSH, PEM, PKCS#8, or PuTTY PPK).
     pub private_key_pem: String,
+    /// Passphrase used to validate/decrypt an encrypted private key during import.
     pub passphrase: String,
+    /// Whether to also store the passphrase encrypted in the vault for passwordless connects.
     pub save_passphrase: bool,
 }
 
@@ -217,19 +326,31 @@ impl Default for ImportKeyState {
     }
 }
 
+/// Mutable form state for creating or editing an SSH [`TunnelProfile`].
 pub struct TunnelEditorState {
+    /// Existing tunnel UUID when editing, or `None` when creating a new tunnel.
     pub existing_id: Option<Uuid>,
+    /// Friendly label displayed in the Tunnels view.
     pub name: String,
+    /// Associated [`HostProfile`] UUID used as the SSH bastion/transport.
     pub host_profile_id: Uuid,
+    /// Forwarding mode (`Local` `-L`, `Remote` `-R`, or `Dynamic` SOCKS5 `-D`).
     pub tunnel_type: TunnelType,
+    /// Local interface address to bind (typically `127.0.0.1`).
     pub local_bind_address: String,
+    /// Local TCP port number (`1..=65535`).
     pub local_port: u16,
+    /// Destination host reachable from the SSH server (unused for Dynamic SOCKS5).
     pub remote_host: String,
+    /// Destination TCP port (`1..=65535`, unused for Dynamic SOCKS5).
     pub remote_port: u16,
+    /// Whether to start this tunnel automatically when opening a terminal to its host.
     pub auto_start_with_host: bool,
 }
 
 impl TunnelEditorState {
+    /// Initializes tunnel form state from an existing [`TunnelProfile`], or populates
+    /// sensible local-forwarding defaults attached to `default_host_id`.
     pub fn from_existing(existing: Option<&TunnelProfile>, default_host_id: Uuid) -> Self {
         if let Some(t) = existing {
             Self {
@@ -259,15 +380,22 @@ impl TunnelEditorState {
     }
 }
 
+/// Mutable form state for launching a quick terminal session (either saved or ad-hoc).
 pub struct QuickSessionState {
+    /// Optional saved host selected from the dropdown; clearing or changing hostname falls back to ad-hoc.
     pub selected_host_id: Option<Uuid>,
+    /// Target hostname or IP address.
     pub hostname: String,
+    /// Target SSH TCP port.
     pub port: u16,
+    /// Remote login username.
     pub username: String,
+    /// `TERM` environment identifier sent to the remote PTY.
     pub terminal_type: String,
 }
 
 impl QuickSessionState {
+    /// Creates an empty quick-session form prefilled with `default_term` and port `22`.
     pub fn new(default_term: &str) -> Self {
         Self {
             selected_host_id: None,
@@ -280,10 +408,15 @@ impl QuickSessionState {
 }
 
 /// Renders the TOFU host key verification dialog if one is pending.
+///
+/// Captures the user's trust/reject decision in a local variable during the
+/// `egui::Window::show` closure so `pending` can be taken and its `oneshot::Sender`
+/// resolved immediately afterward without overlapping borrows.
 pub fn show_host_key_prompt(
     ctx: &egui::Context,
     pending: &mut Option<PendingHostKeyPrompt>,
 ) {
+    // Defer consuming `pending` until after the closure releases its shared borrow.
     let mut decision: Option<bool> = None;
     if let Some(prompt) = pending.as_ref() {
         let title = if prompt.info.is_key_changed {
@@ -351,10 +484,15 @@ pub fn show_host_key_prompt(
 }
 
 /// Renders the runtime credentials prompt (password / key passphrase) if active.
+///
+/// Returns `Some((host, creds, target))` on the frame the user submits the dialog
+/// (via the Connect button or pressing Enter), clearing `pending` at the same time.
+/// Returns `None` while the dialog remains open or if cancelled.
 pub fn show_credential_prompt(
     ctx: &egui::Context,
     pending: &mut Option<PendingCredentialPrompt>,
 ) -> Option<(HostProfile, RuntimeCredentials, CredentialPromptTarget)> {
+    // Collect submit/cancel flags inside the UI closure to avoid mutating `Option` while borrowed.
     let mut submit = false;
     let mut cancel = false;
 
@@ -425,6 +563,8 @@ pub fn show_credential_prompt(
 }
 
 /// Helper to render a combo box for picking a `TERM` type while also allowing custom entry.
+///
+/// Populates preset options from [`TerminalTypeCatalog::COMMON_TYPES`].
 pub fn term_selector_ui(ui: &mut egui::Ui, id_salt: &str, value: &mut String) {
     ui.horizontal(|ui| {
         ui.add(egui::TextEdit::singleline(value).desired_width(170.0));
@@ -444,6 +584,8 @@ pub fn term_selector_ui(ui: &mut egui::Ui, id_salt: &str, value: &mut String) {
     });
 }
 
+/// Renders the two-column form grid for [`HostEditorState`], conditionally showing
+/// the vault password or SSH key picker based on the selected [`AuthMethodType`].
 pub fn render_host_editor_fields(
     ui: &mut egui::Ui,
     state: &mut HostEditorState,

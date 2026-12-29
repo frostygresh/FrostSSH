@@ -1,3 +1,14 @@
+//! End-to-end async integration tests for pure-Rust SCP sink uploads (`scp_upload_file`) against
+//! an in-process mock `russh` SSH server.
+//!
+//! Exercises subtle flow-control and concurrency edge cases:
+//! - Multi-megabyte uploads across small SSH channel windows (128+ `WindowAdjusted` cycles) to
+//!   ensure background `ChannelReadHalf` draining prevents queue deadlocks.
+//! - Mid-transfer remote SCP error frames (`0x01`) + stderr + abrupt channel EOF/Close to verify
+//!   fail-fast error surfacing instead of hanging.
+//! - Cooperative cancellation via [`TransferCancelToken`] while the remote sink is throttled.
+//! - Multiple mid-transfer SSH transport rekeys (`Limits::new`) without stalling or corrupting bytes.
+
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,6 +21,7 @@ use russh::server::{self, Auth, ChannelOpenHandle, Msg, Server as _, Session};
 use russh::{Channel, ChannelId, Limits, client};
 use tempfile::NamedTempFile;
 
+/// Permissive `russh` client handler accepting the ephemeral test server host key.
 struct AcceptAllClient;
 
 impl client::Handler for AcceptAllClient {
@@ -23,6 +35,8 @@ impl client::Handler for AcceptAllClient {
     }
 }
 
+/// In-process mock SSH server implementing the `scp -t` sink protocol with injectable faults
+/// (mid-transfer failure after `fail_after_bytes`, or per-packet artificial backpressure delay).
 #[derive(Clone)]
 struct MockScpServer {
     header_seen: Arc<AtomicBool>,
@@ -65,7 +79,7 @@ impl server::Handler for MockScpServer {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
-        // Initial SCP sink ready ACK
+        // Initial SCP sink ready ACK (0x00)
         session.data(channel, &[0u8][..])?;
         Ok(())
     }
@@ -108,7 +122,7 @@ impl server::Handler for MockScpServer {
             tokio::time::sleep(delay).await;
         }
 
-        // Trailing NUL byte arrives after expected_payload_bytes
+        // Trailing NUL byte arrives after `expected_payload_bytes`; reply with final 0x00 ACK.
         if now >= self.expected_payload_bytes + 1 {
             session.data(channel, &[0u8][..])?;
         }
@@ -116,6 +130,8 @@ impl server::Handler for MockScpServer {
     }
 }
 
+/// Spawns `srv` on an ephemeral loopback port with an ephemeral Ed25519 host key and the given
+/// SSH initial channel `window_size`.
 async fn start_mock_server(
     srv: MockScpServer,
     window_size: u32,
@@ -140,6 +156,8 @@ async fn start_mock_server(
     (addr, task)
 }
 
+/// Connects and authenticates a `russh` client to `addr`, optionally configuring an aggressive
+/// byte-count `rekey_write_limit` to force mid-transfer SSH rekeys.
 async fn connect_mock_client_with_rekey(
     addr: std::net::SocketAddr,
     rekey_write_limit: Option<usize>,
@@ -158,10 +176,12 @@ async fn connect_mock_client_with_rekey(
     handle
 }
 
+/// Connects and authenticates a `russh` client using default rekey limits.
 async fn connect_mock_client(addr: std::net::SocketAddr) -> client::Handle<AcceptAllClient> {
     connect_mock_client_with_rekey(addr, None).await
 }
 
+/// Creates a temporary file filled with deterministic `0x5A` bytes of exact length `size_bytes`.
 fn create_temp_payload(size_bytes: usize) -> NamedTempFile {
     let mut f = NamedTempFile::new().unwrap();
     let block = vec![0x5Au8; 64 * 1024];
@@ -175,6 +195,8 @@ fn create_temp_payload(size_bytes: usize) -> NamedTempFile {
     f
 }
 
+/// Regression test: uploading 16 MB across 128 KB SSH windows (128+ `WindowAdjusted` notifications)
+/// must complete without deadlocking `russh`'s bounded channel message queue.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scp_upload_completes_across_many_small_windows() {
     let size = 16 * 1024 * 1024usize; // 16 MB across 128 KB windows (128+ window wraps)
@@ -215,6 +237,8 @@ async fn scp_upload_completes_across_many_small_windows() {
     server_task.abort();
 }
 
+/// Verifies that a remote `scp -t` error frame and abrupt channel close mid-upload aborts promptly
+/// with the remote diagnostic message rather than hanging until a timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scp_upload_fails_fast_when_remote_errors_and_closes_mid_transfer() {
     let size = 8 * 1024 * 1024usize;
@@ -258,6 +282,7 @@ async fn scp_upload_fails_fast_when_remote_errors_and_closes_mid_transfer() {
     server_task.abort();
 }
 
+/// Verifies that triggering [`TransferCancelToken::cancel`] aborts a throttled SCP upload quickly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scp_upload_honors_cooperative_cancellation() {
     let size = 8 * 1024 * 1024usize;
@@ -305,6 +330,8 @@ async fn scp_upload_honors_cooperative_cancellation() {
     server_task.abort();
 }
 
+/// Regression test: uploading 12 MB with a 3 MB client rekey threshold triggers 3+ mid-transfer
+/// SSH key exchanges and must deliver every byte cleanly without stalling.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scp_upload_survives_multiple_mid_transfer_rekeys() {
     let size = 12 * 1024 * 1024usize; // 12 MB with 3 MB rekey limit -> 3+ mid-transfer rekeys

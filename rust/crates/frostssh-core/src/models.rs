@@ -1,3 +1,13 @@
+//! Serializable domain models and UI catalogs for the FrostSSH vault and session configuration.
+//!
+//! # C# WinUI 3 Vault Compatibility
+//!
+//! Every persisted struct and enum in this module uses `#[serde(rename_all = "PascalCase")]`
+//! (with targeted field renames such as `TunnelProfile::tunnel_type` -> `"Type"`) and per-field
+//! `#[serde(default = "...")]` fallbacks. This guarantees bidirectional JSON compatibility with
+//! `%LocalAppData%\FrostSSH\vault.json` files produced by the original C# WinUI 3 FrostSSH client,
+//! even when older vault files omit newly added optional settings.
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -6,9 +16,12 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum AuthMethodType {
+    /// Authenticate with a password (resolved from a stored credential or prompted at connect time).
     #[default]
     Password,
+    /// Authenticate with an asymmetric SSH private key stored in the vault.
     PrivateKey,
+    /// Always prompt interactively for credentials at connect time (tries password + keyboard-interactive).
     Interactive,
 }
 
@@ -16,17 +29,25 @@ pub enum AuthMethodType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum SshKeyAlgorithm {
+    /// Edwards-curve Digital Signature Algorithm over Curve25519 (recommended default).
     #[default]
     Ed25519,
+    /// RSA with a 2048-bit modulus.
     Rsa2048,
+    /// RSA with a 3072-bit modulus.
     Rsa3072,
+    /// RSA with a 4096-bit modulus.
     Rsa4096,
+    /// ECDSA over NIST P-256 (`ecdsa-sha2-nistp256`).
     EcdsaP256,
+    /// ECDSA over NIST P-384 (`ecdsa-sha2-nistp384`).
     EcdsaP384,
+    /// ECDSA over NIST P-521 (`ecdsa-sha2-nistp521`).
     EcdsaP521,
 }
 
 impl SshKeyAlgorithm {
+    /// Ordered list of all supported key generation algorithms for UI pickers.
     pub const ALL: &'static [SshKeyAlgorithm] = &[
         SshKeyAlgorithm::Ed25519,
         SshKeyAlgorithm::Rsa2048,
@@ -37,6 +58,7 @@ impl SshKeyAlgorithm {
         SshKeyAlgorithm::EcdsaP521,
     ];
 
+    /// Returns a descriptive UI label for algorithm selection dropdowns.
     pub fn label(self) -> &'static str {
         match self {
             SshKeyAlgorithm::Ed25519 => "Ed25519 (Recommended)",
@@ -49,6 +71,7 @@ impl SshKeyAlgorithm {
         }
     }
 
+    /// Returns a concise algorithm name persisted in [`StoredSshKey::algorithm_display`].
     pub fn display_name(self) -> &'static str {
         match self {
             SshKeyAlgorithm::Ed25519 => "Ed25519",
@@ -66,13 +89,17 @@ impl SshKeyAlgorithm {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum TunnelType {
+    /// Local port forward (`ssh -L`): listens locally and forwards over SSH to a remote host/port.
     #[default]
     Local,
+    /// Remote port forward (`ssh -R`): listens on the SSH server and forwards back to a local target.
     Remote,
+    /// Dynamic SOCKS5 proxy (`ssh -D`): listens locally and routes arbitrary TCP targets via `direct-tcpip`.
     Dynamic,
 }
 
 impl TunnelType {
+    /// Returns a compact label including the equivalent OpenSSH CLI flag (`-L`, `-R`, `-D`).
     pub fn short_label(self) -> &'static str {
         match self {
             TunnelType::Local => "Local (-L)",
@@ -86,12 +113,15 @@ impl TunnelType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum TransferProtocol {
+    /// Pure-Rust SCP sink/source protocol (`scp -t` / `scp -f`) over an SSH exec channel.
     #[default]
     Scp,
+    /// Native SFTP v3 subsystem (`russh-sftp`); falls back to SCP if the server disables SFTP.
     Sftp,
 }
 
 impl TransferProtocol {
+    /// Returns the uppercase protocol name (`"SCP"` or `"SFTP"`) for UI badges.
     pub fn label(self) -> &'static str {
         match self {
             TransferProtocol::Scp => "SCP",
@@ -104,19 +134,24 @@ impl TransferProtocol {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum TerminalCursorStyle {
+    /// Solid or hollow character cell block cursor.
     #[default]
     Block,
+    /// Thin vertical I-beam cursor at the leading edge of the cell.
     Bar,
+    /// Horizontal underline cursor along the bottom of the cell.
     Underline,
 }
 
 impl TerminalCursorStyle {
+    /// All supported cursor styles in UI display order.
     pub const ALL: &'static [TerminalCursorStyle] = &[
         TerminalCursorStyle::Block,
         TerminalCursorStyle::Bar,
         TerminalCursorStyle::Underline,
     ];
 
+    /// Returns the human-readable cursor style name for settings pickers.
     pub fn label(self) -> &'static str {
         match self {
             TerminalCursorStyle::Block => "Block",
@@ -130,17 +165,23 @@ impl TerminalCursorStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum HostsViewMode {
+    /// Detailed single-column list showing full endpoint and metadata.
     #[default]
     List,
+    /// Condensed multi-row view optimized for large host inventories.
     Compact,
+    /// Card grid layout grouped visually by host category.
     Tiles,
 }
 
-/// Metadata describing a standard `TERM` environment identifier.
+/// Metadata describing a standard `TERM` environment identifier offered in host/app settings.
 #[derive(Debug, Clone, Copy)]
 pub struct TerminalTypeOption {
+    /// Exact `TERM` value sent in the SSH `pty-req` message (e.g., `"xterm-256color"`).
     pub term_name: &'static str,
+    /// Label displayed in dropdown menus.
     pub display_name: &'static str,
+    /// Short explanation of capabilities and compatibility.
     pub description: &'static str,
 }
 
@@ -148,6 +189,7 @@ pub struct TerminalTypeOption {
 pub struct TerminalTypeCatalog;
 
 impl TerminalTypeCatalog {
+    /// Curated list of standard `TERM` values from modern 256-color xterm to legacy VT100/dumb.
     pub const COMMON_TYPES: &'static [TerminalTypeOption] = &[
         TerminalTypeOption {
             term_name: "xterm-256color",
@@ -196,6 +238,7 @@ impl TerminalTypeCatalog {
         },
     ];
 
+    /// Built-in terminal color palette names supported by the FrostSSH UI.
     pub const TERMINAL_THEMES: &'static [&'static str] = &[
         "Frost Dark",
         "One Dark",
@@ -205,6 +248,7 @@ impl TerminalTypeCatalog {
         "Frost Light",
     ];
 
+    /// Recommended monospace font families available on Windows and developer workstations.
     pub const MONOSPACE_FONTS: &'static [&'static str] = &[
         "Cascadia Mono",
         "Cascadia Code",
@@ -214,6 +258,8 @@ impl TerminalTypeCatalog {
         "Courier New",
     ];
 }
+
+// Serde default-value helpers kept in sync with the C# WinUI 3 vault schema defaults.
 
 fn default_group() -> String {
     "Default".to_string()
@@ -279,26 +325,42 @@ fn default_schema_version() -> i32 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct HostProfile {
+    /// Unique identifier for this host profile (referenced by [`TunnelProfile::host_profile_id`]).
     pub id: Uuid,
+    /// Human-friendly display label shown in the hosts list and terminal tabs.
     pub name: String,
+    /// Logical folder/category used to organize and sort hosts (defaults to `"Default"`).
     #[serde(default = "default_group")]
     pub group: String,
+    /// DNS name or IP address of the SSH server.
     pub hostname: String,
+    /// TCP port of the SSH server (defaults to `22`).
     #[serde(default = "default_port")]
     pub port: u16,
+    /// SSH login username (defaults to `"root"`).
     #[serde(default = "default_username")]
     pub username: String,
+    /// Primary authentication strategy used when connecting to this host.
     pub auth_method: AuthMethodType,
+    /// Optional reference to a [`StoredCredential`] used when `auth_method` is [`AuthMethodType::Password`].
     pub credential_id: Option<Uuid>,
+    /// Optional reference to a [`StoredSshKey`] used when `auth_method` is [`AuthMethodType::PrivateKey`].
     pub ssh_key_id: Option<Uuid>,
+    /// `TERM` identifier requested during PTY allocation (falls back to app default if blank).
     #[serde(default = "default_term")]
     pub terminal_type: String,
+    /// Interval in seconds between SSH keepalive probes (`0` disables keepalives).
     #[serde(default = "default_keep_alive")]
     pub keep_alive_seconds: u32,
+    /// Default file-transfer engine selected when opening this host in the file manager.
     pub preferred_transfer_protocol: TransferProtocol,
+    /// Optional command automatically written to the remote shell immediately after connecting.
     pub startup_command: Option<String>,
+    /// Free-form user notes associated with this server.
     pub notes: String,
+    /// UTC timestamp when the host profile was first created.
     pub created_at: DateTime<Utc>,
+    /// UTC timestamp of the most recent successful terminal connection, if any.
     pub last_connected_at: Option<DateTime<Utc>>,
 }
 
@@ -326,7 +388,7 @@ impl Default for HostProfile {
 }
 
 impl HostProfile {
-    /// Formatted `user@host:port` string for UI display.
+    /// Returns a formatted `user@host:port` endpoint string for UI display and logging.
     pub fn endpoint_display(&self) -> String {
         format!("{}@{}:{}", self.username, self.hostname, self.port)
     }
@@ -336,12 +398,19 @@ impl HostProfile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct StoredCredential {
+    /// Unique identifier referenced by [`HostProfile::credential_id`].
     pub id: Uuid,
+    /// User-facing label for this credential entry.
     pub name: String,
+    /// Fallback username used if a linked host leaves its own username blank.
     pub username: String,
+    /// Base64-encoded DPAPI ciphertext of the password (never stored in plaintext).
     pub encrypted_password: String,
+    /// Free-form user notes.
     pub notes: String,
+    /// UTC creation timestamp.
     pub created_at: DateTime<Utc>,
+    /// UTC timestamp of the most recent update.
     pub updated_at: DateTime<Utc>,
 }
 
@@ -364,15 +433,25 @@ impl Default for StoredCredential {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct StoredSshKey {
+    /// Unique identifier referenced by [`HostProfile::ssh_key_id`].
     pub id: Uuid,
+    /// User-facing label for this SSH key.
     pub name: String,
+    /// Display string describing the key algorithm (e.g., `"Ed25519"`, `"RSA 4096"`).
     pub algorithm_display: String,
+    /// Single-line OpenSSH `authorized_keys`-formatted public key.
     pub public_key_open_ssh: String,
+    /// Standard OpenSSH unpadded Base64 SHA-256 fingerprint (`SHA256:...`).
     pub fingerprint_sha256: String,
+    /// Comment embedded in the public key (e.g., `user@host`).
     pub comment: String,
+    /// Base64-encoded DPAPI ciphertext of the private key PEM/OpenSSH blob.
     pub encrypted_private_key: String,
+    /// Optional Base64-encoded DPAPI ciphertext of the key passphrase, if saved in the vault.
     pub encrypted_passphrase: Option<String>,
+    /// Indicates whether the private key itself is passphrase-encrypted (even if not saved in vault).
     pub has_passphrase: bool,
+    /// UTC creation/import timestamp.
     pub created_at: DateTime<Utc>,
 }
 
@@ -397,20 +476,31 @@ impl Default for StoredSshKey {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct TunnelProfile {
+    /// Unique identifier for this tunnel profile.
     pub id: Uuid,
+    /// User-facing display name for the tunnel.
     pub name: String,
+    /// Identifier of the [`HostProfile`] through which this tunnel connects.
     pub host_profile_id: Uuid,
+    /// Forwarding direction (`Local`, `Remote`, or `Dynamic`).
+    /// Serialized as `"Type"` to match the C# `TunnelProfile.Type` property.
     #[serde(rename = "Type")]
     pub tunnel_type: TunnelType,
+    /// Local listen interface (for Local/Dynamic) or local destination host (for Remote).
     #[serde(default = "default_local_bind")]
     pub local_bind_address: String,
+    /// Local listen port (for Local/Dynamic) or local destination port (for Remote).
     #[serde(default = "default_local_port")]
     pub local_port: u16,
+    /// Remote target host (for Local) or remote bind interface (for Remote; `"*"` maps to `"0.0.0.0"`).
     #[serde(default = "default_local_bind")]
     pub remote_host: String,
+    /// Remote target port (for Local) or remote bind port (for Remote).
     #[serde(default = "default_remote_port")]
     pub remote_port: u16,
+    /// When `true`, interactive terminal sessions for `host_profile_id` automatically activate this tunnel.
     pub auto_start_with_host: bool,
+    /// Free-form user notes.
     pub notes: String,
 }
 
@@ -432,7 +522,7 @@ impl Default for TunnelProfile {
 }
 
 impl TunnelProfile {
-    /// Compact route description displayed in the Tunnels list and status logs.
+    /// Returns a compact route summary string displayed in the Tunnels list and status logs.
     pub fn route_summary(&self) -> String {
         match self.tunnel_type {
             TunnelType::Local => format!(
@@ -454,10 +544,15 @@ impl TunnelProfile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct KnownHostEntry {
+    /// Normalized `<lowercase_hostname>:<port>` lookup key.
     pub host_key: String,
+    /// OpenSSH public key algorithm identifier (e.g., `"ssh-ed25519"`).
     pub algorithm: String,
+    /// Unpadded Base64 SHA-256 host key fingerprint (`SHA256:...`).
     pub fingerprint_sha256: String,
+    /// UTC timestamp when the host key was first trusted.
     pub first_seen_at: DateTime<Utc>,
+    /// UTC timestamp when the host key was most recently trusted or updated.
     pub last_seen_at: DateTime<Utc>,
 }
 
@@ -478,27 +573,40 @@ impl Default for KnownHostEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct AppSettings {
+    /// Fallback `TERM` value used when a host profile leaves `terminal_type` empty.
     #[serde(default = "default_term")]
     pub default_terminal_type: String,
+    /// Name of the active terminal color palette (from [`TerminalTypeCatalog::TERMINAL_THEMES`]).
     #[serde(default = "default_terminal_theme")]
     pub terminal_theme: String,
+    /// Monospace font family used in the terminal emulator.
     #[serde(default = "default_font_family")]
     pub font_family: String,
+    /// Terminal font size in logical points.
     #[serde(default = "default_font_size")]
     pub font_size: u16,
+    /// Visual cursor shape rendered in the terminal emulator.
     pub cursor_style: TerminalCursorStyle,
+    /// Whether the terminal cursor blinks.
     #[serde(default = "default_true")]
     pub cursor_blink: bool,
+    /// Maximum number of scrollback history lines retained per terminal tab.
     #[serde(default = "default_scrollback")]
     pub scrollback_lines: usize,
+    /// Default file-transfer protocol for newly created hosts and ad-hoc file manager sessions.
     pub default_transfer_protocol: TransferProtocol,
+    /// Optional user-chosen starting local directory for the dual-pane SCP/SFTP file browser.
     pub default_local_scp_directory: Option<String>,
+    /// Default SSH keepalive interval in seconds for newly created hosts.
     #[serde(default = "default_keep_alive")]
     pub default_keep_alive_seconds: u32,
+    /// When `true`, unknown SSH host keys require interactive approval; when `false`, first-seen keys are auto-trusted (changed keys still warn).
     #[serde(default = "default_true")]
     pub strict_host_key_checking: bool,
+    /// Overall application chrome theme (`"System"`, `"Dark"`, or `"Light"`).
     #[serde(default = "default_app_theme")]
     pub app_theme: String,
+    /// Preferred gallery layout for the Hosts page.
     pub hosts_view_mode: HostsViewMode,
 }
 
@@ -526,13 +634,20 @@ impl Default for AppSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct VaultData {
+    /// Vault schema version number (currently `1`).
     #[serde(default = "default_schema_version")]
     pub schema_version: i32,
+    /// Saved SSH host connection profiles.
     pub hosts: Vec<HostProfile>,
+    /// DPAPI-encrypted reusable password credentials.
     pub credentials: Vec<StoredCredential>,
+    /// DPAPI-encrypted SSH key pairs.
     pub ssh_keys: Vec<StoredSshKey>,
+    /// Saved SSH port-forwarding tunnel definitions.
     pub tunnels: Vec<TunnelProfile>,
+    /// Pinned SSH server host keys for TOFU verification.
     pub known_hosts: Vec<KnownHostEntry>,
+    /// Global application settings and defaults.
     pub settings: AppSettings,
 }
 

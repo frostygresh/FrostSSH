@@ -1,3 +1,15 @@
+//! Reusable Windows 11 Fluent Design widget primitives for `egui`.
+//!
+//! All controls in this module read their colors dynamically from
+//! [`FluentTokens::for_ui`] so they adapt seamlessly between Dark and Light modes,
+//! and render vector icons using the registered `Segoe Fluent Icons` font family
+//! (`FLUENT_ICONS_FAMILY`).
+//!
+//! Primitives include page frames/headers, elevated cards, accent and standard
+//! buttons, square icon buttons, pill badges, animated toggle switches, WinUI 3
+//! `Pivot` tabs, `NavigationViewItem` rows, `InfoBar` banners, and empty-state
+//! placeholders.
+
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect,
     Response, RichText, Sense, Stroke, Ui, Vec2,
@@ -5,47 +17,86 @@ use egui::{
 
 use crate::theme::{FLUENT_ICONS_FAMILY, FluentTokens};
 
-/// Exact Segoe Fluent Icons glyphs matching the WinUI 3 XAML pages.
+/// Exact `Segoe Fluent Icons` Private Use Area (`U+E700..=U+F8FF`) glyph codepoints
+/// matching the WinUI 3 XAML pages.
+///
+/// Each constant is a single PUA Unicode scalar rendered via [`icon_font`] using
+/// `SegoeIcons.ttf` (Windows 11) or `segmdl2.ttf` (Windows 10).
 pub mod icons {
+    /// Server / network host glyph (`U+E977`).
     pub const SERVER: &str = "\u{E977}";
+    /// Command prompt / terminal glyph (`U+E756`).
     pub const TERMINAL: &str = "\u{E756}";
+    /// File transfer / sync folder glyph (`U+E8F1`).
     pub const TRANSFER: &str = "\u{E8F1}";
+    /// Network / port-forwarding tunnel glyph (`U+E968`).
     pub const TUNNEL: &str = "\u{E968}";
+    /// SSH key / permissions glyph (`U+E8D7`).
     pub const KEY: &str = "\u{E8D7}";
+    /// Vault / password lock glyph (`U+E72E`).
     pub const LOCK: &str = "\u{E72E}";
+    /// Settings gear glyph (`U+E713`).
     pub const SETTINGS: &str = "\u{E713}";
+    /// Information circle glyph (`U+E946`).
     pub const INFO: &str = "\u{E946}";
+    /// Plus / add action glyph (`U+E710`).
     pub const ADD: &str = "\u{E710}";
+    /// Minus / remove action glyph (`U+E738`).
     pub const REMOVE: &str = "\u{E738}";
+    /// Pencil / edit action glyph (`U+E70F`).
     pub const EDIT: &str = "\u{E70F}";
+    /// Trash can / delete action glyph (`U+E74D`).
     pub const DELETE: &str = "\u{E74D}";
+    /// Clipboard copy glyph (`U+E8C8`).
     pub const COPY: &str = "\u{E8C8}";
+    /// Export / save-out glyph (`U+EDE1`).
     pub const EXPORT: &str = "\u{EDE1}";
+    /// Import / open-in glyph (`U+E8B5`).
     pub const IMPORT: &str = "\u{E8B5}";
+    /// Folder / directory glyph (`U+E8B7`).
     pub const FOLDER: &str = "\u{E8B7}";
+    /// Document / file glyph (`U+E8A5`).
     pub const FILE: &str = "\u{E8A5}";
+    /// New folder glyph (`U+E8F4`).
     pub const NEW_FOLDER: &str = "\u{E8F4}";
+    /// Rename glyph (`U+E8AC`).
     pub const RENAME: &str = "\u{E8AC}";
+    /// Up arrow / parent directory glyph (`U+E74A`).
     pub const UP: &str = "\u{E74A}";
+    /// Home directory glyph (`U+E80F`).
     pub const HOME: &str = "\u{E80F}";
+    /// Refresh / reload glyph (`U+E72C`).
     pub const REFRESH: &str = "\u{E72C}";
+    /// Right arrow / upload direction glyph (`U+E72A`).
     pub const FORWARD: &str = "\u{E72A}";
+    /// Left arrow / download direction glyph (`U+E72B`).
     pub const BACK: &str = "\u{E72B}";
+    /// Local PC / workstation glyph (`U+E7F4`).
     pub const PC: &str = "\u{E7F4}";
+    /// Detailed list view mode glyph (`U+E8FD`).
     pub const LIST: &str = "\u{E8FD}";
+    /// Compact density view mode glyph (`U+E71D`).
     pub const COMPACT: &str = "\u{E71D}";
+    /// Tile grid view mode glyph (`U+F0E2`).
     pub const TILES: &str = "\u{F0E2}";
+    /// Search magnifying glass glyph (`U+E721`).
     pub const SEARCH: &str = "\u{E721}";
+    /// Checkmark glyph (`U+E73E`).
     pub const CHECK_CIRCLE: &str = "\u{E73E}";
+    /// Close / dismiss cross glyph (`U+E711`).
     pub const CLOSE: &str = "\u{E711}";
+    /// Play / start tunnel glyph (`U+E768`).
     pub const PLAY: &str = "\u{E768}";
+    /// Stop / halt tunnel glyph (`U+E71A`).
     pub const STOP: &str = "\u{E71A}";
 }
 
+/// Constructs an `egui::FontId` targeting the `Segoe Fluent Icons` font family at `size` points.
 pub fn icon_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(FLUENT_ICONS_FAMILY.into()))
 }
 
+/// Wraps a `Segoe Fluent Icons` glyph string in a styled `RichText` for use inside labels.
 pub fn icon_text(glyph: &str, size: f32, color: Color32) -> RichText {
     RichText::new(glyph).font(icon_font(size)).color(color)
 }
@@ -104,6 +155,10 @@ pub fn accent_button(ui: &mut Ui, icon: Option<&str>, label: &str) -> Response {
     accent_button_enabled(ui, true, icon, label)
 }
 
+/// Accent CTA button that can be rendered in an interactive or disabled state.
+///
+/// When `enabled` is `false`, click sensing is downgraded to hover-only and the
+/// surface falls back to muted neutral fills.
 pub fn accent_button_enabled(
     ui: &mut Ui,
     enabled: bool,
@@ -111,6 +166,7 @@ pub fn accent_button_enabled(
     label: &str,
 ) -> Response {
     let t = FluentTokens::for_ui(ui);
+    // Measure label width upfront so the button rect fits icon + label cleanly centered.
     let text_galley = ui.painter().layout_no_wrap(
         label.to_string(),
         FontId::proportional(13.5),
@@ -169,6 +225,7 @@ pub fn standard_button(ui: &mut Ui, icon: Option<&str>, label: &str) -> Response
     standard_button_enabled(ui, true, icon, label)
 }
 
+/// Standard neutral button with hairline stroke and explicit enabled/disabled state.
 pub fn standard_button_enabled(
     ui: &mut Ui,
     enabled: bool,
@@ -242,10 +299,13 @@ pub fn icon_button(ui: &mut Ui, glyph: &str, tooltip: &str) -> Response {
     icon_button_sized(ui, true, glyph, 30.0, 13.0, tooltip)
 }
 
+/// Square `30x30` Fluent icon-only button that can be toggled between enabled and disabled.
 pub fn icon_button_enabled(ui: &mut Ui, enabled: bool, glyph: &str, tooltip: &str) -> Response {
     icon_button_sized(ui, enabled, glyph, 30.0, 13.0, tooltip)
 }
 
+/// Square Fluent icon-only button with configurable outer box dimension, glyph font size,
+/// enabled flag, and optional hover tooltip.
 pub fn icon_button_sized(
     ui: &mut Ui,
     enabled: bool,
@@ -385,6 +445,8 @@ pub fn info_bar_success(ui: &mut Ui, title: &str, message: &str) {
 }
 
 /// WinUI 3 pill `ToggleSwitch` control.
+///
+/// Mutates `on` in place when clicked and returns `true` on the frame the value changed.
 pub fn toggle_switch(ui: &mut Ui, on: &mut bool, label: &str) -> bool {
     let t = FluentTokens::for_ui(ui);
     let mut changed = false;
@@ -397,6 +459,7 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool, label: &str) -> bool {
             changed = true;
         }
 
+        // Smoothly interpolate knob position (`0.0` = Off, `1.0` = On) across frames.
         let how_on = ui.ctx().animate_bool_responsive(resp.id, *on);
         let radius = rect.height() * 0.5;
         let bg = if *on {
@@ -555,6 +618,8 @@ pub fn nav_item(
 }
 
 /// Centered WinUI 3 empty state panel with muted icon, title, subtitle, and optional CTA button.
+///
+/// Returns `true` if `cta_label` was provided and the user clicked the button this frame.
 pub fn empty_state(
     ui: &mut Ui,
     glyph: &str,
