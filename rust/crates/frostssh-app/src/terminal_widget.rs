@@ -17,8 +17,9 @@
 //! 4. **Key encoding (`encode_key`)**: Translates `egui::Key` + `Modifiers` into
 //!    standard VT100/XTerm escape sequences, respecting DECCKM application-cursor mode.
 
-use egui::{Color32, Event, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Vec2};
+use egui::{Color32, CursorIcon, Event, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, Vec2};
 use frostssh_core::TerminalCursorStyle;
+use vt100::{MouseProtocolEncoding, MouseProtocolMode};
 
 use crate::theme::TerminalPalette;
 
@@ -53,6 +54,12 @@ struct AnsiNormalizer {
     utf8_expected: usize,
     /// Most recently printed printable Unicode scalar, repeated by `CSI n b` (`REP`).
     last_char: Option<char>,
+    /// Whether the VT100 `G0` character set is designated to DEC Special Graphics (`ESC ( 0`).
+    g0_dec_graphics: bool,
+    /// Whether the VT100 `G1` character set is designated to DEC Special Graphics (`ESC ) 0`).
+    g1_dec_graphics: bool,
+    /// Whether `GL` currently invokes `G1` (`SO` `0x0E`) instead of `G0` (`SI` `0x0F`).
+    gl_uses_g1: bool,
 }
 
 /// Byte-level state machine for [`AnsiNormalizer`].
@@ -62,6 +69,8 @@ enum NormState {
     Normal,
     /// Saw `0x1B` (`ESC`) and waiting for the introducer byte (e.g. `[` for CSI or `E` for NEL).
     Esc,
+    /// Saw `ESC (`, `ESC )`, `ESC *`, or `ESC +` and waiting for the character-set designator byte.
+    EscCharset(u8),
     /// Inside a CSI sequence (`ESC [`), accumulating parameter/intermediate bytes until final byte.
     Csi,
 }
@@ -85,16 +94,31 @@ impl AnsiNormalizer {
             utf8_buf: Vec::with_capacity(4),
             utf8_expected: 0,
             last_char: None,
+            g0_dec_graphics: false,
+            g1_dec_graphics: false,
+            gl_uses_g1: false,
         }
     }
 
-    /// Resets all in-flight escape/UTF-8 buffers (called when the terminal screen is cleared).
+    /// Resets all in-flight escape/UTF-8 buffers and character-set state.
     fn reset(&mut self) {
         self.state = NormState::Normal;
         self.csi_buf.clear();
         self.utf8_buf.clear();
         self.utf8_expected = 0;
         self.last_char = None;
+        self.g0_dec_graphics = false;
+        self.g1_dec_graphics = false;
+        self.gl_uses_g1 = false;
+    }
+
+    /// Returns `true` when the currently active `GL` character set is DEC Special Graphics.
+    fn active_dec_graphics(&self) -> bool {
+        if self.gl_uses_g1 {
+            self.g1_dec_graphics
+        } else {
+            self.g0_dec_graphics
+        }
     }
 
     /// Processes an incoming byte chunk into normalized output segments and optional terminal queries.
@@ -118,6 +142,24 @@ impl AnsiNormalizer {
                         self.utf8_buf.clear();
                         self.utf8_expected = 0;
                         self.state = NormState::Esc;
+                    } else if b == 0x0E {
+                        // SO (Shift Out): invoke G1 into GL (used by ncurses/iftop ACS).
+                        self.utf8_buf.clear();
+                        self.utf8_expected = 0;
+                        self.gl_uses_g1 = true;
+                    } else if b == 0x0F {
+                        // SI (Shift In): restore G0 into GL.
+                        self.utf8_buf.clear();
+                        self.utf8_expected = 0;
+                        self.gl_uses_g1 = false;
+                    } else if self.active_dec_graphics()
+                        && let Some(ch) = dec_special_graphics(b)
+                    {
+                        self.utf8_buf.clear();
+                        self.utf8_expected = 0;
+                        self.last_char = Some(ch);
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                     } else {
                         self.track_last_char(b);
                         out.push(b);
@@ -128,9 +170,21 @@ impl AnsiNormalizer {
                         self.csi_buf.clear();
                         self.state = NormState::Csi;
                     }
+                    b'(' | b')' | b'*' | b'+' => {
+                        self.state = NormState::EscCharset(b);
+                    }
                     b'E' => {
                         // ESC E (NEL - Next Line) -> CR + LF
                         out.extend_from_slice(b"\r\n");
+                        self.state = NormState::Normal;
+                    }
+                    b'c' => {
+                        // ESC c (RIS - Full Reset): reset charset designations and pass through.
+                        self.g0_dec_graphics = false;
+                        self.g1_dec_graphics = false;
+                        self.gl_uses_g1 = false;
+                        out.push(0x1B);
+                        out.push(b'c');
                         self.state = NormState::Normal;
                     }
                     _ => {
@@ -139,6 +193,15 @@ impl AnsiNormalizer {
                         self.state = NormState::Normal;
                     }
                 },
+                NormState::EscCharset(slot) => {
+                    // Designate G0 (`(`) or G1 (`)`) to DEC Special Graphics (`0`) or ASCII (`B`, etc.).
+                    match slot {
+                        b'(' => self.g0_dec_graphics = b == b'0',
+                        b')' => self.g1_dec_graphics = b == b'0',
+                        _ => {}
+                    }
+                    self.state = NormState::Normal;
+                }
                 NormState::Csi => {
                     if (0x40..=0x7E).contains(&b) {
                         // Final byte of CSI sequence
@@ -332,6 +395,49 @@ impl AnsiNormalizer {
     }
 }
 
+/// Maps a VT100 DEC Special Graphics (Alternate Character Set, `ESC ( 0` / `ESC ) 0`)
+/// byte in `0x5F..=0x7E` to its corresponding Unicode symbol/box-drawing character.
+///
+/// Used by `ncurses` applications such as `iftop`, `raspi-config`, `alsamixer`, and `mc`.
+fn dec_special_graphics(b: u8) -> Option<char> {
+    let ch = match b {
+        0x5F => ' ', // blank
+        0x60 => '◆', // diamond
+        0x61 => '▒', // checkerboard
+        0x62 => '␉', // HT
+        0x63 => '␌', // FF
+        0x64 => '␍', // CR
+        0x65 => '␊', // LF
+        0x66 => '°', // degree
+        0x67 => '±', // plus/minus
+        0x68 => '␤', // NL
+        0x69 => '␋', // VT
+        0x6A => '┘', // lower-right corner
+        0x6B => '┐', // upper-right corner
+        0x6C => '┌', // upper-left corner
+        0x6D => '└', // lower-left corner
+        0x6E => '┼', // crossing lines
+        0x6F => '⎺', // scan line 1
+        0x70 => '⎻', // scan line 3
+        0x71 => '─', // horizontal line
+        0x72 => '⎼', // scan line 7
+        0x73 => '⎽', // scan line 9
+        0x74 => '├', // left tee
+        0x75 => '┤', // right tee
+        0x76 => '┴', // bottom tee
+        0x77 => '┬', // top tee
+        0x78 => '│', // vertical line
+        0x79 => '≤', // less-than-or-equal
+        0x7A => '≥', // greater-than-or-equal
+        0x7B => 'π', // pi
+        0x7C => '≠', // not-equal
+        0x7D => '£', // UK pound
+        0x7E => '·', // bullet / middle dot
+        _ => return None,
+    };
+    Some(ch)
+}
+
 /// Parses the first semicolon-delimited numeric CSI parameter, returning `default`
 /// when the parameter is omitted, non-numeric, or `0` (per ECMA-48 default-parameter rules).
 fn parse_first_param(params: &[u8], default: usize) -> usize {
@@ -383,7 +489,8 @@ fn normalize_colon_sgr(params: &[u8]) -> Vec<u8> {
 }
 
 /// Interactive pure-Rust VT100/ANSI/256-color/TrueColor terminal emulator widget backed by `vt100::Parser`
-/// plus `AnsiNormalizer` (HVP/REP/CNL/CPL/SCOSC/DSR/DA1) and pixel-perfect Braille/Block/Box rendering.
+/// plus `AnsiNormalizer` (HVP/REP/CNL/CPL/SCOSC/DSR/DA1), full XTerm/SGR/UTF-8 mouse reporting,
+/// and pixel-perfect Braille/Block/Box rendering.
 pub struct TerminalEmulatorWidget {
     /// Underlying VT100/ANSI screen state and scrollback ring buffer.
     parser: vt100::Parser,
@@ -403,6 +510,16 @@ pub struct TerminalEmulatorWidget {
     selection_end: Option<(u16, u16)>,
     /// Whether the user is actively dragging a primary-button selection.
     is_selecting: bool,
+    /// Active XTerm button code (`0` = Left, `1` = Middle, `2` = Right) currently held
+    /// while forwarding mouse events to a remote TUI application.
+    mouse_pressed_button: Option<u8>,
+    /// Last `(row, col)` reported to the remote TUI during motion tracking so sub-cell
+    /// pointer jitter does not flood the SSH channel.
+    last_mouse_cell: Option<(u16, u16)>,
+    /// Fractional vertical scroll accumulator (in logical pixels) for wheel/trackpad ticks.
+    scroll_accum_y: f32,
+    /// Fractional horizontal scroll accumulator (in logical pixels) for wheel/trackpad ticks.
+    scroll_accum_x: f32,
 }
 
 impl TerminalEmulatorWidget {
@@ -421,6 +538,10 @@ impl TerminalEmulatorWidget {
             selection_start: None,
             selection_end: None,
             is_selecting: false,
+            mouse_pressed_button: None,
+            last_mouse_cell: None,
+            scroll_accum_y: 0.0,
+            scroll_accum_x: 0.0,
         }
     }
 
@@ -432,6 +553,26 @@ impl TerminalEmulatorWidget {
     /// Returns the current terminal height in character rows.
     pub fn rows(&self) -> u16 {
         self.rows
+    }
+
+    /// Returns `true` when the remote application has enabled any XTerm mouse tracking mode
+    /// (`?9h`, `?1000h`, `?1002h`, or `?1003h`).
+    pub fn is_mouse_reporting(&self) -> bool {
+        self.parser.screen().mouse_protocol_mode() != MouseProtocolMode::None
+    }
+
+    /// Encodes clipboard text for transmission to the remote PTY, wrapping it in
+    /// bracketed paste delimiters (`\x1b[200~`…`\x1b[201~`) when DEC mode `?2004h` is active.
+    pub fn format_paste(&self, text: &str) -> Vec<u8> {
+        if self.parser.screen().bracketed_paste() {
+            let mut out = Vec::with_capacity(text.len() + 12);
+            out.extend_from_slice(b"\x1b[200~");
+            out.extend_from_slice(text.as_bytes());
+            out.extend_from_slice(b"\x1b[201~");
+            out
+        } else {
+            text.as_bytes().to_vec()
+        }
     }
 
     /// Feeds raw bytes received from the remote SSH PTY into the normalizer + VT100 parser.
@@ -471,6 +612,10 @@ impl TerminalEmulatorWidget {
         self.parser = vt100::Parser::new(self.rows, self.cols, self.scrollback_limit);
         self.normalizer.reset();
         self.scroll_offset = 0;
+        self.mouse_pressed_button = None;
+        self.last_mouse_cell = None;
+        self.scroll_accum_y = 0.0;
+        self.scroll_accum_x = 0.0;
         self.clear_selection();
     }
 
@@ -478,6 +623,56 @@ impl TerminalEmulatorWidget {
     pub fn clear_selection(&mut self) {
         self.selection_start = None;
         self.selection_end = None;
+        self.is_selecting = false;
+    }
+
+    /// Selects the contiguous word (or whitespace run) containing cell `(row, col)`.
+    ///
+    /// Triggered by double-clicking in local selection mode.
+    fn select_word_at(&mut self, row: u16, col: u16) {
+        let screen = self.parser.screen();
+        let cell_char = |c: u16| -> char {
+            screen
+                .cell(row, c)
+                .and_then(|cell| cell.contents().chars().next())
+                .unwrap_or(' ')
+        };
+
+        let anchor = cell_char(col);
+        let target_is_word = is_word_char(anchor);
+
+        let mut start_col = col;
+        while start_col > 0 && is_word_char(cell_char(start_col - 1)) == target_is_word {
+            start_col -= 1;
+        }
+
+        let max_col = self.cols.saturating_sub(1);
+        let mut end_col = col;
+        while end_col < max_col && is_word_char(cell_char(end_col + 1)) == target_is_word {
+            end_col += 1;
+        }
+
+        self.selection_start = Some((row, start_col));
+        self.selection_end = Some((row, end_col));
+        self.is_selecting = false;
+    }
+
+    /// Selects the entire visible line at `row` (up to the last non-empty column).
+    ///
+    /// Triggered by triple-clicking in local selection mode.
+    fn select_line_at(&mut self, row: u16) {
+        let screen = self.parser.screen();
+        let mut last_non_empty = 0u16;
+        for c in 0..self.cols {
+            if let Some(cell) = screen.cell(row, c) {
+                let s = cell.contents();
+                if !s.is_empty() && s != " " {
+                    last_non_empty = c;
+                }
+            }
+        }
+        self.selection_start = Some((row, 0));
+        self.selection_end = Some((row, last_non_empty));
         self.is_selecting = false;
     }
 
@@ -583,67 +778,309 @@ impl TerminalEmulatorWidget {
         }
         let has_focus = response.has_focus() || allow_input && !ui.ctx().wants_keyboard_input();
 
-        // Mouse wheel scrollback
+        let max_col = i32::from(self.cols.saturating_sub(1));
+        let max_row = i32::from(self.rows.saturating_sub(1));
+        let pos_to_cell = |pos: Pos2| -> (u16, u16) {
+            let col = (((pos.x - inner.left()) / cell_w).floor() as i32).clamp(0, max_col) as u16;
+            let row = (((pos.y - inner.top()) / cell_h).floor() as i32).clamp(0, max_row) as u16;
+            (row, col)
+        };
+
+        let (mouse_mode, mouse_encoding, alt_screen, app_cursor) = {
+            let screen = self.parser.screen();
+            (
+                screen.mouse_protocol_mode(),
+                screen.mouse_protocol_encoding(),
+                screen.alternate_screen(),
+                screen.application_cursor(),
+            )
+        };
+
+        // Reset latched remote button state whenever the remote TUI disables mouse tracking.
+        if mouse_mode == MouseProtocolMode::None {
+            self.mouse_pressed_button = None;
+            self.last_mouse_cell = None;
+        }
+
+        let current_mods = ui.input(|i| i.modifiers);
+        // Holding Shift temporarily bypasses remote mouse tracking (standard xterm / Windows
+        // Terminal convention) so the user can still select, copy, and paste inside mouse TUIs.
+        let forward_mouse =
+            allow_input && mouse_mode != MouseProtocolMode::None && !current_mods.shift;
+
+        // Show an arrow cursor when remote mouse tracking is active, or an I-beam cursor
+        // during local text selection (including Shift-bypass inside mouse apps).
         if response.hovered() {
-            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll_y.abs() > 1.0 {
-                let delta_lines = (scroll_y / cell_h).round() as isize;
-                if delta_lines != 0 {
-                    let next = if delta_lines > 0 {
-                        self.scroll_offset
-                            .saturating_add(delta_lines as usize)
-                            .min(self.scrollback_limit)
-                    } else {
-                        self.scroll_offset.saturating_sub((-delta_lines) as usize)
-                    };
-                    self.parser.set_scrollback(next);
-                    self.scroll_offset = self.parser.screen().scrollback();
+            ui.ctx().set_cursor_icon(if forward_mouse {
+                CursorIcon::Default
+            } else {
+                CursorIcon::Text
+            });
+        }
+
+        let events = ui.input(|i| i.events.clone());
+
+        // --- Mouse Wheel Handling (Zoom / Remote Mouse Wheel / Alternate Scroll / Scrollback) ---
+        if response.hovered() {
+            let raw_scroll = ui.input(|i| i.raw_scroll_delta);
+            if current_mods.ctrl && raw_scroll.y.abs() > 0.1 {
+                // Ctrl + Mouse Wheel zooms terminal font size in/out.
+                out.font_size_delta += if raw_scroll.y > 0.0 { 1 } else { -1 };
+                self.scroll_accum_y = 0.0;
+            } else {
+                // Accumulate vertical scroll delta; reset residual when scroll direction flips.
+                if raw_scroll.y != 0.0 {
+                    if self.scroll_accum_y.signum() != raw_scroll.y.signum()
+                        && self.scroll_accum_y != 0.0
+                    {
+                        self.scroll_accum_y = 0.0;
+                    }
+                    self.scroll_accum_y += raw_scroll.y;
+                }
+                if raw_scroll.x != 0.0 {
+                    if self.scroll_accum_x.signum() != raw_scroll.x.signum()
+                        && self.scroll_accum_x != 0.0
+                    {
+                        self.scroll_accum_x = 0.0;
+                    }
+                    self.scroll_accum_x += raw_scroll.x;
+                }
+
+                if forward_mouse {
+                    // Forward wheel ticks to the remote TUI as XTerm wheel buttons (64..=67).
+                    let wheel_step = 32.0_f32;
+                    let cell = ui
+                        .input(|i| i.pointer.hover_pos())
+                        .map(pos_to_cell)
+                        .unwrap_or((0, 0));
+
+                    let ticks_y = (self.scroll_accum_y / wheel_step).trunc() as i32;
+                    if ticks_y != 0 {
+                        self.scroll_accum_y -= ticks_y as f32 * wheel_step;
+                        let wheel_btn = if ticks_y > 0 { 64 } else { 65 };
+                        let count = ticks_y.unsigned_abs().min(8);
+                        for _ in 0..count {
+                            if let Some(seq) = encode_mouse_event(
+                                mouse_mode,
+                                mouse_encoding,
+                                MouseAction::Wheel(wheel_btn),
+                                cell.0,
+                                cell.1,
+                                current_mods,
+                            ) {
+                                out.input_bytes.extend_from_slice(&seq);
+                            }
+                        }
+                    }
+
+                    let ticks_x = (self.scroll_accum_x / wheel_step).trunc() as i32;
+                    if ticks_x != 0 {
+                        self.scroll_accum_x -= ticks_x as f32 * wheel_step;
+                        let wheel_btn = if ticks_x > 0 { 66 } else { 67 };
+                        let count = ticks_x.unsigned_abs().min(8);
+                        for _ in 0..count {
+                            if let Some(seq) = encode_mouse_event(
+                                mouse_mode,
+                                mouse_encoding,
+                                MouseAction::Wheel(wheel_btn),
+                                cell.0,
+                                cell.1,
+                                current_mods,
+                            ) {
+                                out.input_bytes.extend_from_slice(&seq);
+                            }
+                        }
+                    }
+                } else if alt_screen && allow_input {
+                    // Alternate Scroll Mode: inside full-screen pagers (`less`, `man`, `git log`)
+                    // that don't enable XTerm mouse reporting, translate wheel notches into Up/Down.
+                    let alt_step = 32.0_f32;
+                    let ticks_y = (self.scroll_accum_y / alt_step).trunc() as i32;
+                    if ticks_y != 0 {
+                        self.scroll_accum_y -= ticks_y as f32 * alt_step;
+                        let arrow = if ticks_y > 0 {
+                            if app_cursor { b"\x1bOA" } else { b"\x1b[A" }
+                        } else if app_cursor {
+                            b"\x1bOB"
+                        } else {
+                            b"\x1b[B"
+                        };
+                        let count = ticks_y.unsigned_abs().min(6);
+                        for _ in 0..count {
+                            out.input_bytes.extend_from_slice(arrow);
+                        }
+                    }
+                } else {
+                    // Normal screen: scroll local scrollback history.
+                    let line_step = cell_h.max(14.0);
+                    let delta_lines = (self.scroll_accum_y / line_step).trunc() as isize;
+                    if delta_lines != 0 {
+                        self.scroll_accum_y -= delta_lines as f32 * line_step;
+                        let next = if delta_lines > 0 {
+                            self.scroll_offset
+                                .saturating_add(delta_lines as usize)
+                                .min(self.scrollback_limit)
+                        } else {
+                            self.scroll_offset.saturating_sub((-delta_lines) as usize)
+                        };
+                        self.parser.set_scrollback(next);
+                        self.scroll_offset = self.parser.screen().scrollback();
+                    }
                 }
             }
         }
 
-        // Mouse selection (left drag)
-        let pos_to_cell = |pos: Pos2| -> (u16, u16) {
-            let col = (((pos.x - inner.left()) / cell_w).floor() as i32)
-                .clamp(0, i32::from(self.cols.saturating_sub(1))) as u16;
-            let row = (((pos.y - inner.top()) / cell_h).floor() as i32)
-                .clamp(0, i32::from(self.rows.saturating_sub(1))) as u16;
-            (row, col)
-        };
-
-        if response.drag_started_by(egui::PointerButton::Primary)
-            && let Some(pos) = response.interact_pointer_pos()
-        {
-            let cell = pos_to_cell(pos);
-            self.selection_start = Some(cell);
-            self.selection_end = Some(cell);
-            self.is_selecting = true;
-        } else if self.is_selecting && response.dragged_by(egui::PointerButton::Primary) {
-            if let Some(pos) = response.interact_pointer_pos() {
-                self.selection_end = Some(pos_to_cell(pos));
+        // --- Mouse Button & Motion Handling ---
+        if forward_mouse || self.mouse_pressed_button.is_some() {
+            // Remote TUI mouse reporting path (`?9h`, `?1000h`, `?1002h`, `?1003h`).
+            let mut handled_motion = false;
+            for ev in &events {
+                match *ev {
+                    Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers,
+                    } => {
+                        let Some(btn_code) = pointer_button_to_xterm(button) else {
+                            continue;
+                        };
+                        if pressed {
+                            if forward_mouse && rect.contains(pos) {
+                                response.request_focus();
+                                self.clear_selection();
+                                let cell = pos_to_cell(pos);
+                                self.mouse_pressed_button = Some(btn_code);
+                                self.last_mouse_cell = Some(cell);
+                                if let Some(seq) = encode_mouse_event(
+                                    mouse_mode,
+                                    mouse_encoding,
+                                    MouseAction::Press(btn_code),
+                                    cell.0,
+                                    cell.1,
+                                    modifiers,
+                                ) {
+                                    out.input_bytes.extend_from_slice(&seq);
+                                }
+                            }
+                        } else if self.mouse_pressed_button == Some(btn_code) {
+                            // Always deliver the matching release even if the pointer left `rect`
+                            // or Shift was pressed mid-drag, so the remote app never gets stuck.
+                            self.mouse_pressed_button = None;
+                            let cell = pos_to_cell(pos);
+                            self.last_mouse_cell = Some(cell);
+                            if let Some(seq) = encode_mouse_event(
+                                mouse_mode,
+                                mouse_encoding,
+                                MouseAction::Release(btn_code),
+                                cell.0,
+                                cell.1,
+                                modifiers,
+                            ) {
+                                out.input_bytes.extend_from_slice(&seq);
+                            }
+                        }
+                    }
+                    Event::PointerMoved(pos) if forward_mouse => {
+                        let should_report = match mouse_mode {
+                            MouseProtocolMode::AnyMotion => rect.contains(pos),
+                            MouseProtocolMode::ButtonMotion => {
+                                self.mouse_pressed_button.is_some()
+                            }
+                            _ => false,
+                        };
+                        if should_report {
+                            let cell = pos_to_cell(pos);
+                            if self.last_mouse_cell != Some(cell) {
+                                self.last_mouse_cell = Some(cell);
+                                handled_motion = true;
+                                if let Some(seq) = encode_mouse_event(
+                                    mouse_mode,
+                                    mouse_encoding,
+                                    MouseAction::Motion(self.mouse_pressed_button),
+                                    cell.0,
+                                    cell.1,
+                                    current_mods,
+                                ) {
+                                    out.input_bytes.extend_from_slice(&seq);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
-        } else if response.drag_stopped_by(egui::PointerButton::Primary) {
-            self.is_selecting = false;
-        } else if response.clicked_by(egui::PointerButton::Primary) {
-            self.clear_selection();
-        }
 
-        // Right-click copies selection if present, otherwise pastes
-        if response.clicked_by(egui::PointerButton::Secondary) {
-            if let Some(text) = self.selected_text() {
-                out.copy_text = Some(text);
+            // Fallback hover check in case pointer moved into the widget without emitting PointerMoved.
+            if !handled_motion
+                && forward_mouse
+                && mouse_mode == MouseProtocolMode::AnyMotion
+                && let Some(pos) = ui.input(|i| i.pointer.hover_pos())
+                && rect.contains(pos)
+            {
+                let cell = pos_to_cell(pos);
+                if self.last_mouse_cell != Some(cell) {
+                    self.last_mouse_cell = Some(cell);
+                    if let Some(seq) = encode_mouse_event(
+                        mouse_mode,
+                        mouse_encoding,
+                        MouseAction::Motion(self.mouse_pressed_button),
+                        cell.0,
+                        cell.1,
+                        current_mods,
+                    ) {
+                        out.input_bytes.extend_from_slice(&seq);
+                    }
+                }
+            }
+        } else {
+            // Local mouse interaction path: drag-select, double-click word, triple-click line,
+            // middle-click paste, and right-click copy/paste.
+            if response.triple_clicked_by(PointerButton::Primary)
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                let (row, _) = pos_to_cell(pos);
+                self.select_line_at(row);
+            } else if response.double_clicked_by(PointerButton::Primary)
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                let (row, col) = pos_to_cell(pos);
+                self.select_word_at(row, col);
+            } else if response.drag_started_by(PointerButton::Primary)
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                let cell = pos_to_cell(pos);
+                self.selection_start = Some(cell);
+                self.selection_end = Some(cell);
+                self.is_selecting = true;
+            } else if self.is_selecting && response.dragged_by(PointerButton::Primary) {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    self.selection_end = Some(pos_to_cell(pos));
+                }
+            } else if response.drag_stopped_by(PointerButton::Primary) {
+                self.is_selecting = false;
+            } else if response.clicked_by(PointerButton::Primary) {
                 self.clear_selection();
-            } else {
+            }
+
+            // Middle-click pastes from clipboard (classic Unix/Windows Terminal behavior).
+            if response.clicked_by(PointerButton::Middle) {
                 out.request_paste = true;
+            }
+
+            // Right-click copies selection if present, otherwise pastes from clipboard.
+            if response.clicked_by(PointerButton::Secondary) {
+                if let Some(text) = self.selected_text() {
+                    out.copy_text = Some(text);
+                    self.clear_selection();
+                } else {
+                    out.request_paste = true;
+                }
             }
         }
 
         // Keyboard input capture when focused and no modal/text input holds focus
         if allow_input && has_focus {
-            // DECCKM (`?1h`) switches arrow keys from CSI (`\x1b[A`) to SS3 (`\x1bOA`)
-            // as expected by full-screen TUI apps like `vim`, `less`, and `htop`.
-            let app_cursor = self.parser.screen().application_cursor();
-            let events = ui.input(|i| i.events.clone());
             for ev in events {
                 match ev {
                     Event::Copy => {
@@ -654,7 +1091,7 @@ impl TerminalEmulatorWidget {
                     Event::Paste(text) => {
                         if !text.is_empty() {
                             self.snap_to_bottom();
-                            out.input_bytes.extend_from_slice(text.as_bytes());
+                            out.input_bytes.extend_from_slice(&self.format_paste(&text));
                         }
                     }
                     Event::Text(text) => {
@@ -1167,6 +1604,121 @@ fn encode_key(key: Key, mods: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     }
 }
 
+/// Semantic mouse event forwarded to [`encode_mouse_event`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MouseAction {
+    /// Mouse button pressed (`0` = Left, `1` = Middle, `2` = Right).
+    Press(u8),
+    /// Mouse button released (`0` = Left, `1` = Middle, `2` = Right).
+    Release(u8),
+    /// Pointer moved to a new cell while holding `Some(button)` or hovering (`None`).
+    Motion(Option<u8>),
+    /// Scroll wheel tick (`64` = Up, `65` = Down, `66` = Left, `67` = Right).
+    Wheel(u8),
+}
+
+/// Maps an `egui` pointer button to its XTerm mouse protocol button code.
+fn pointer_button_to_xterm(button: PointerButton) -> Option<u8> {
+    match button {
+        PointerButton::Primary => Some(0),
+        PointerButton::Middle => Some(1),
+        PointerButton::Secondary => Some(2),
+        _ => None,
+    }
+}
+
+/// Returns `true` for characters that belong to a contiguous word during double-click selection.
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':' | '~' | '@')
+}
+
+/// Encodes a local mouse action at 0-based cell `(row, col)` into the XTerm wire sequence
+/// requested by the remote TUI (`Default` X10/VT200, `Utf8` `?1005h`, or `Sgr` `?1006h`).
+///
+/// Returns `None` if the active `mode` does not report `action` (e.g., releases in X10
+/// `Press`-only mode) or if coordinates exceed the representable range of `Default`/`Utf8` encoding.
+fn encode_mouse_event(
+    mode: MouseProtocolMode,
+    encoding: MouseProtocolEncoding,
+    action: MouseAction,
+    row: u16,
+    col: u16,
+    mods: Modifiers,
+) -> Option<Vec<u8>> {
+    // Filter actions according to the active XTerm tracking mode.
+    match (mode, action) {
+        (MouseProtocolMode::None, _) => return None,
+        (MouseProtocolMode::Press, MouseAction::Press(_) | MouseAction::Wheel(_)) => {}
+        (MouseProtocolMode::Press, _) => return None,
+        (MouseProtocolMode::PressRelease, MouseAction::Motion(_)) => return None,
+        (MouseProtocolMode::ButtonMotion, MouseAction::Motion(None)) => return None,
+        _ => {}
+    }
+
+    // X10 (`Press`) mode omits keyboard modifier bits per the XTerm specification.
+    let mod_bits: u8 = if mode == MouseProtocolMode::Press {
+        0
+    } else {
+        (if mods.shift { 4 } else { 0 })
+            | (if mods.alt { 8 } else { 0 })
+            | (if mods.ctrl { 16 } else { 0 })
+    };
+
+    let (cb, is_release) = match action {
+        MouseAction::Press(btn) => (btn | mod_bits, false),
+        MouseAction::Release(btn) => match encoding {
+            // SGR preserves the released button number and distinguishes release with trailing `m`.
+            MouseProtocolEncoding::Sgr => (btn | mod_bits, true),
+            // Legacy Default and UTF-8 encodings use button code `3` to signal any release.
+            MouseProtocolEncoding::Default | MouseProtocolEncoding::Utf8 => (3 | mod_bits, true),
+        },
+        MouseAction::Motion(Some(btn)) => ((btn | 32) | mod_bits, false),
+        MouseAction::Motion(None) => ((3 | 32) | mod_bits, false),
+        MouseAction::Wheel(btn) => (btn | mod_bits, false),
+    };
+
+    // XTerm mouse coordinates are 1-based (`col + 1`, `row + 1`).
+    let cx = u32::from(col) + 1;
+    let cy = u32::from(row) + 1;
+
+    match encoding {
+        MouseProtocolEncoding::Sgr => {
+            let suffix = if is_release { 'm' } else { 'M' };
+            Some(format!("\x1b[<{cb};{cx};{cy}{suffix}").into_bytes())
+        }
+        MouseProtocolEncoding::Default => {
+            // Legacy single-byte encoding adds 32 and cannot represent coordinates > 223 (`223+32=255`).
+            if cx > 223 || cy > 223 {
+                return None;
+            }
+            Some(vec![
+                0x1B,
+                b'[',
+                b'M',
+                cb.saturating_add(32),
+                (cx as u8).saturating_add(32),
+                (cy as u8).saturating_add(32),
+            ])
+        }
+        MouseProtocolEncoding::Utf8 => {
+            // UTF-8 mode (`?1005h`) encodes `(val + 32)` as Unicode scalars up to 2047 (`coord <= 2015`).
+            if cx > 2015 || cy > 2015 {
+                return None;
+            }
+            let c_cb = char::from_u32(u32::from(cb) + 32)?;
+            let c_x = char::from_u32(cx + 32)?;
+            let c_y = char::from_u32(cy + 32)?;
+            let mut out = Vec::with_capacity(9);
+            out.extend_from_slice(b"\x1b[M");
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(c_cb.encode_utf8(&mut buf).as_bytes());
+            out.extend_from_slice(c_x.encode_utf8(&mut buf).as_bytes());
+            out.extend_from_slice(c_y.encode_utf8(&mut buf).as_bytes());
+            Some(out)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1232,5 +1784,174 @@ mod tests {
             let p = TerminalPalette::by_name(name);
             assert_ne!(p.background, p.foreground, "theme {name} bg == fg");
         }
+    }
+
+    #[test]
+    fn encodes_sgr_default_and_utf8_mouse_events() {
+        // SGR press, release, motion, wheel, and Ctrl+Alt modifiers (`1-based` coords: col=9->10, row=4->5)
+        assert_eq!(
+            encode_mouse_event(
+                MouseProtocolMode::PressRelease,
+                MouseProtocolEncoding::Sgr,
+                MouseAction::Press(0),
+                4,
+                9,
+                Modifiers::NONE,
+            ),
+            Some(b"\x1b[<0;10;5M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                MouseProtocolMode::PressRelease,
+                MouseProtocolEncoding::Sgr,
+                MouseAction::Release(0),
+                4,
+                9,
+                Modifiers::NONE,
+            ),
+            Some(b"\x1b[<0;10;5m".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                MouseProtocolMode::ButtonMotion,
+                MouseProtocolEncoding::Sgr,
+                MouseAction::Motion(Some(0)),
+                4,
+                9,
+                Modifiers::CTRL,
+            ),
+            Some(b"\x1b[<48;10;5M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                MouseProtocolMode::AnyMotion,
+                MouseProtocolEncoding::Sgr,
+                MouseAction::Motion(None),
+                0,
+                0,
+                Modifiers::NONE,
+            ),
+            Some(b"\x1b[<35;1;1M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_event(
+                MouseProtocolMode::PressRelease,
+                MouseProtocolEncoding::Sgr,
+                MouseAction::Wheel(64),
+                2,
+                3,
+                Modifiers::NONE,
+            ),
+            Some(b"\x1b[<64;4;3M".to_vec())
+        );
+
+        // X10 Press-only mode suppresses releases and motion
+        assert_eq!(
+            encode_mouse_event(
+                MouseProtocolMode::Press,
+                MouseProtocolEncoding::Default,
+                MouseAction::Release(0),
+                0,
+                0,
+                Modifiers::NONE,
+            ),
+            None
+        );
+
+        // Legacy Default encoding uses `3` for release and rejects coords > 223
+        assert_eq!(
+            encode_mouse_event(
+                MouseProtocolMode::PressRelease,
+                MouseProtocolEncoding::Default,
+                MouseAction::Release(2),
+                0,
+                0,
+                Modifiers::NONE,
+            ),
+            Some(vec![0x1B, b'[', b'M', 35, 33, 33])
+        );
+        assert_eq!(
+            encode_mouse_event(
+                MouseProtocolMode::PressRelease,
+                MouseProtocolEncoding::Default,
+                MouseAction::Press(0),
+                0,
+                250,
+                Modifiers::NONE,
+            ),
+            None
+        );
+
+        // UTF-8 encoding handles coordinates > 223 cleanly
+        let utf8_ev = encode_mouse_event(
+            MouseProtocolMode::PressRelease,
+            MouseProtocolEncoding::Utf8,
+            MouseAction::Press(0),
+            0,
+            250,
+            Modifiers::NONE,
+        )
+        .expect("utf8 mouse event");
+        assert!(utf8_ev.starts_with(b"\x1b[M "));
+        assert!(utf8_ev.len() > 6);
+    }
+
+    #[test]
+    fn mouse_protocol_and_bracketed_paste_modes_are_tracked() {
+        let mut w = TerminalEmulatorWidget::new(80, 24, 500);
+        assert!(!w.is_mouse_reporting());
+        assert_eq!(w.format_paste("echo hi"), b"echo hi");
+
+        // Enable SGR mouse tracking (`?1002h` + `?1006h`) and bracketed paste (`?2004h`)
+        w.process_bytes(b"\x1b[?1002h\x1b[?1006h\x1b[?2004h");
+        assert!(w.is_mouse_reporting());
+        assert_eq!(
+            w.parser.screen().mouse_protocol_mode(),
+            MouseProtocolMode::ButtonMotion
+        );
+        assert_eq!(
+            w.parser.screen().mouse_protocol_encoding(),
+            MouseProtocolEncoding::Sgr
+        );
+        assert_eq!(w.format_paste("ls -la"), b"\x1b[200~ls -la\x1b[201~");
+
+        // Disable mouse tracking (`?1002l`)
+        w.process_bytes(b"\x1b[?1002l");
+        assert!(!w.is_mouse_reporting());
+    }
+
+    #[test]
+    fn double_click_word_and_triple_click_line_selection() {
+        let mut w = TerminalEmulatorWidget::new(80, 24, 500);
+        w.process_bytes(b"ssh bfrost@pi-hole.frost.local -p 22\r\nsecond line");
+
+        // Double-click inside `bfrost@pi-hole.frost.local`
+        w.select_word_at(0, 8);
+        assert_eq!(
+            w.selected_text().as_deref(),
+            Some("bfrost@pi-hole.frost.local")
+        );
+
+        // Triple-click selects full first line
+        w.select_line_at(0);
+        assert_eq!(
+            w.selected_text().as_deref(),
+            Some("ssh bfrost@pi-hole.frost.local -p 22")
+        );
+    }
+
+    #[test]
+    fn dec_special_graphics_acs_draws_iftop_borders_and_rep() {
+        let mut w = TerminalEmulatorWidget::new(80, 24, 500);
+        // G0 DEC Special Graphics (`ESC ( 0`) + `REP` (`CSI 3 b`) + back to ASCII (`ESC ( B`)
+        w.process_bytes(b"\x1b(0mq\x1b[3bvqq\x1b(B ok\r\n");
+        // G1 DEC Special Graphics (`ESC ) 0`) invoked with SO (`0x0E`) and exited with SI (`0x0F`)
+        w.process_bytes(b"\x1b)0\x0elqxk\x0f plain");
+
+        w.select_line_at(0);
+        assert_eq!(w.selected_text().as_deref(), Some("└────┴── ok"));
+
+        w.select_line_at(1);
+        assert_eq!(w.selected_text().as_deref(), Some("┌─│┐ plain"));
     }
 }
