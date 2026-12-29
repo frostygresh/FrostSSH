@@ -218,6 +218,9 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                         t.text_secondary,
                         true,
                     );
+                    if tab.widget.is_mouse_reporting() {
+                        badge_pill(ui, "Mouse", t.pill_bg, t.accent_text, false);
+                    }
                     if tab.attached_tunnels > 0 {
                         badge_pill(
                             ui,
@@ -348,10 +351,12 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
     }
 
     if want_paste {
-        if let Some(text) = paste_from_clipboard()
-            && let Some(ref handle) = app.terminal_tabs[active_idx].handle
-        {
-            handle.send_input(text.into_bytes());
+        if let Some(text) = paste_from_clipboard() {
+            let tab = &mut app.terminal_tabs[active_idx];
+            let payload = tab.widget.format_paste(&text);
+            if let Some(ref handle) = tab.handle {
+                handle.send_input(payload);
+            }
         }
     }
 
@@ -393,9 +398,11 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
 
             if widget_out.request_paste
                 && let Some(text) = paste_from_clipboard()
-                && let Some(ref handle) = tab.handle
             {
-                handle.send_input(text.into_bytes());
+                let payload = tab.widget.format_paste(&text);
+                if let Some(ref handle) = tab.handle {
+                    handle.send_input(payload);
+                }
             }
 
             // Combine toolbar zoom button clicks and keyboard Ctrl++/Ctrl+- deltas,
