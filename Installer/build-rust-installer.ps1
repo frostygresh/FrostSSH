@@ -117,11 +117,11 @@ foreach ($t in $selectedTargets) {
             if (-not $arm64Check) {
                 throw "MSVC ARM64 CRT libraries (lib\arm64\msvcrt.lib) were not found. Open Visual Studio Installer -> Modify -> Individual components -> install 'MSVC C++ ARM64/ARM64EC build tools (Latest)', then re-run."
             }
-            $clangDirs = @(
+            $clangDirs = @(@(
                 (Join-Path $vsRoot "VC\Tools\Llvm\x64\bin"),
                 (Join-Path $vsRoot "VC\Tools\Llvm\bin"),
                 "C:\Program Files\LLVM\bin"
-            ) | Where-Object { $_ -and (Test-Path (Join-Path $_ "clang.exe")) }
+            ) | Where-Object { $_ -and (Test-Path (Join-Path $_ "clang.exe")) })
             if ($clangDirs.Count -gt 0) {
                 $envLines += "set `"PATH=$($clangDirs[0]);%PATH%`""
                 Write-Host "Added Clang to PATH for ARM64 crypto assembly: $($clangDirs[0])"
