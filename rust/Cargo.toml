@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/frostssh-core",
+    "crates/frostssh-app",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.22"
+sha2 = "0.10"
+zeroize = "1.8"
+regex = "1"
+rand = "0.8"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+dirs = "6"
+russh = "0.52"
+russh-sftp = "2.1"
+ssh-key = { version = "0.6", features = ["ed25519", "rsa", "ecdsa", "p256", "p384", "p521", "encryption", "rand_core"] }
+eframe = "0.31"
+egui = "0.31"
+vt100 = "0.15"
+rfd = "0.15"
+arboard = "3.4"
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+] }

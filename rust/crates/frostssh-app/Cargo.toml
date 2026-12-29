@@ -1,0 +1,25 @@
+[package]
+name = "frostssh-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "frostssh"
+path = "src/main.rs"
+
+[dependencies]
+frostssh-core = { path = "../frostssh-core" }
+anyhow.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+eframe.workspace = true
+egui.workspace = true
+vt100.workspace = true
+rfd.workspace = true
+arboard.workspace = true
+image.workspace = true
+dirs.workspace = true
