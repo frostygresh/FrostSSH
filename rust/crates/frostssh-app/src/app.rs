@@ -18,7 +18,7 @@
 //!   [`SshConnectionFactory`], [`TunnelManagerService`], [`ScpTransferService`], and
 //!   [`SshKeyGeneratorService`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -103,6 +103,8 @@ pub struct TerminalTab {
 pub enum ScpUiEvent {
     /// Initial SSH/SFTP connection and home-directory listing completed.
     Connected {
+        /// Target host profile UUID owning this SCP session.
+        host_id: Uuid,
         /// Display name of the connected host.
         host_name: String,
         /// Initial resolved remote working directory.
@@ -113,18 +115,30 @@ pub enum ScpUiEvent {
         entries: Vec<RemoteFileEntry>,
     },
     /// Remote SCP/SFTP session closed cleanly or dropped due to transport error.
-    Disconnected,
+    Disconnected {
+        /// Target host profile UUID whose session closed.
+        host_id: Uuid,
+    },
     /// Remote directory listing completed after navigation or refresh.
     RemoteListed {
+        /// Target host profile UUID whose directory was listed.
+        host_id: Uuid,
         /// Canonicalized remote directory path returned by `ScpTransferService`.
         remote_dir: String,
         /// Entries inside `remote_dir`.
         entries: Vec<RemoteFileEntry>,
     },
     /// Incremental byte-progress tick emitted during an active upload or download.
-    Progress(TransferProgress),
+    Progress {
+        /// Target host profile UUID performing the transfer.
+        host_id: Uuid,
+        /// Progress snapshot for the active file.
+        progress: TransferProgress,
+    },
     /// Batch upload or download finished (or was cancelled by the user).
     TransferDone {
+        /// Target host profile UUID whose transfer completed.
+        host_id: Uuid,
         /// Final summary shown in the SCP status bar.
         status: String,
         /// Whether to reload the local directory listing on completion.
@@ -134,6 +148,8 @@ pub enum ScpUiEvent {
     },
     /// Remote metadata mutation (`mkdir`, `rename`, `chmod`, `delete`) finished.
     OperationDone {
+        /// Target host profile UUID where the operation completed.
+        host_id: Uuid,
         /// Summary text shown in the SCP status bar.
         status: String,
         /// Whether to refresh the remote file pane.
@@ -141,6 +157,8 @@ pub enum ScpUiEvent {
     },
     /// Background SCP/SFTP operation failed; displayed both in status bar and modal alert.
     Error {
+        /// Target host profile UUID where the error occurred.
+        host_id: Uuid,
         /// Modal dialog title.
         title: String,
         /// Formatted error message.
@@ -148,22 +166,52 @@ pub enum ScpUiEvent {
     },
 }
 
-/// UI and background-service state for the dual-pane SCP/SFTP transfer workspace.
-pub struct ScpPaneState {
+/// Independent SCP/SFTP connection and remote browser state for a single SSH host.
+pub struct ScpHostSession {
+    /// Target host profile UUID (`Uuid::nil()` for ad-hoc Quick Connect sessions).
+    pub host_id: Uuid,
+    /// Display name of the remote host.
+    pub host_name: String,
     /// Shared async transfer service guarded by a Tokio mutex (one active operation at a time).
     pub service: Arc<tokio::sync::Mutex<ScpTransferService>>,
+    /// Active transfer protocol (`TransferProtocol::Scp` or `TransferProtocol::Sftp`) for this host.
+    pub protocol: TransferProtocol,
+    /// Whether an SSH/SCP/SFTP connection is currently established for this host.
+    pub connected: bool,
+    /// Whether the connected server negotiated SFTP support.
+    pub sftp_available: bool,
+    /// Guards against overlapping connects, listings, transfers, or remote mutations on this host.
+    pub busy: bool,
+    /// Current remote working directory browsed on this host.
+    pub remote_dir: String,
+    /// Editable remote path bar buffer synchronized with `remote_dir`.
+    pub remote_path_input: String,
+    /// Remote directory entries returned by `ScpTransferService`.
+    pub remote_entries: Vec<RemoteFileEntry>,
+    /// Selected remote full paths in the right pane for this host.
+    pub selected_remote: HashSet<String>,
+    /// Primary status line rendered at the bottom of the SCP view when this host is active.
+    pub status_text: String,
+    /// Secondary transfer byte-count / percentage detail line for this host.
+    pub detail_text: String,
+    /// Normalized transfer progress bar fraction (`0.0..=1.0`).
+    pub progress_fraction: f32,
+    /// Cooperative cancellation handle for the currently running upload/download, if any.
+    pub transfer_cancel: Option<TransferCancelToken>,
+}
+
+/// UI and background-service state for the dual-pane SCP/SFTP transfer workspace.
+pub struct ScpPaneState {
+    /// Active and connecting per-host SCP/SFTP sessions keyed by `HostProfile::id`.
+    ///
+    /// Keeping one [`ScpHostSession`] per host allows multiple SSH hosts to remain
+    /// connected simultaneously and switch remote file trees immediately when
+    /// changing the Target SSH Host selector.
+    pub sessions: HashMap<Uuid, ScpHostSession>,
     /// Currently chosen host profile in the SCP connection toolbar.
     pub selected_host_id: Option<Uuid>,
     /// Active transfer protocol (`TransferProtocol::Scp` or `TransferProtocol::Sftp`).
     pub protocol: TransferProtocol,
-    /// Whether an SSH/SCP/SFTP connection is currently established.
-    pub connected: bool,
-    /// Whether the connected server negotiated SFTP support.
-    pub sftp_available: bool,
-    /// Display name of the currently connected remote host.
-    pub connected_host_name: String,
-    /// Guards against overlapping connects, listings, transfers, or remote mutations.
-    pub busy: bool,
     /// Current local working directory shown in the left pane.
     pub local_dir: PathBuf,
     /// Editable local path bar buffer synchronized with `local_dir`.
@@ -174,30 +222,75 @@ pub struct ScpPaneState {
     pub local_entries: Vec<LocalFileItem>,
     /// Selected local entry paths in the left pane.
     pub selected_local: HashSet<PathBuf>,
-    /// Current remote working directory shown in the right pane.
-    pub remote_dir: String,
-    /// Editable remote path bar buffer synchronized with `remote_dir`.
-    pub remote_path_input: String,
-    /// Remote directory entries returned by `ScpTransferService`.
-    pub remote_entries: Vec<RemoteFileEntry>,
-    /// Selected remote full paths in the right pane.
-    pub selected_remote: HashSet<String>,
-    /// Primary status line rendered at the bottom of the SCP view.
-    pub status_text: String,
-    /// Secondary transfer byte-count / percentage detail line.
-    pub detail_text: String,
-    /// Normalized transfer progress bar fraction (`0.0..=1.0`).
-    pub progress_fraction: f32,
-    /// Cooperative cancellation handle for the currently running upload/download, if any.
-    pub transfer_cancel: Option<TransferCancelToken>,
+    /// Status text displayed when the currently selected host has no active session.
+    pub idle_status_text: String,
     /// In-flight drag payload when dragging local items onto the remote pane.
     pub drag_local: Option<Vec<LocalFileItem>>,
-    /// In-flight drag payload when dragging remote items onto the local pane.
-    pub drag_remote: Option<Vec<RemoteFileEntry>>,
+    /// In-flight drag payload when dragging remote items onto the local pane: `(source_host_id, entries)`.
+    pub drag_remote: Option<(Uuid, Vec<RemoteFileEntry>)>,
     /// Sender cloned into spawned Tokio tasks to deliver [`ScpUiEvent`] messages to the UI.
     pub events_tx: mpsc::UnboundedSender<ScpUiEvent>,
     /// Receiver drained non-blockingly each frame inside `FrostSshApp::poll_background_events`.
     pub events_rx: mpsc::UnboundedReceiver<ScpUiEvent>,
+}
+
+impl ScpPaneState {
+    /// Returns the session for `selected_host_id`, if one is connecting or connected.
+    pub fn active_session(&self) -> Option<&ScpHostSession> {
+        self.selected_host_id.and_then(|id| self.sessions.get(&id))
+    }
+
+    /// Returns a mutable reference to the session for `selected_host_id`, if present.
+    pub fn active_session_mut(&mut self) -> Option<&mut ScpHostSession> {
+        self.selected_host_id
+            .and_then(|id| self.sessions.get_mut(&id))
+    }
+
+    /// Returns `true` when `host_id` has an established SCP/SFTP session.
+    pub fn is_host_connected(&self, host_id: Uuid) -> bool {
+        self.sessions.get(&host_id).is_some_and(|s| s.connected)
+    }
+
+    /// Returns `true` when the currently selected target host has an established SCP/SFTP session.
+    pub fn is_active_connected(&self) -> bool {
+        self.active_session().is_some_and(|s| s.connected)
+    }
+
+    /// Returns `true` when the currently selected target host has an operation in flight.
+    pub fn is_active_busy(&self) -> bool {
+        self.active_session().is_some_and(|s| s.busy)
+    }
+
+    /// Counts how many remote hosts currently have established SCP/SFTP sessions.
+    pub fn connected_sessions_count(&self) -> usize {
+        self.sessions.values().filter(|s| s.connected).count()
+    }
+
+    /// Returns `true` if any per-host SCP/SFTP session currently has an operation in flight.
+    pub fn any_session_busy(&self) -> bool {
+        self.sessions.values().any(|s| s.busy)
+    }
+
+    /// Returns the status bar text for the currently selected host (or idle status).
+    pub fn active_status_text(&self) -> &str {
+        self.active_session()
+            .map(|s| s.status_text.as_str())
+            .unwrap_or(self.idle_status_text.as_str())
+    }
+
+    /// Returns the detail line text for the currently selected host.
+    pub fn active_detail_text(&self) -> &str {
+        self.active_session()
+            .map(|s| s.detail_text.as_str())
+            .unwrap_or("")
+    }
+
+    /// Returns the progress bar fraction for the currently selected host.
+    pub fn active_progress_fraction(&self) -> f32 {
+        self.active_session()
+            .map(|s| s.progress_fraction)
+            .unwrap_or(0.0)
+    }
 }
 
 /// Main `eframe::App` state container for FrostSSH.
@@ -283,9 +376,6 @@ impl FrostSshApp {
 
         let factory = Arc::new(SshConnectionFactory::new(vault.clone()));
         let tunnel_manager = Arc::new(TunnelManagerService::new(vault.clone(), factory.clone()));
-        let scp_service = Arc::new(tokio::sync::Mutex::new(ScpTransferService::new(
-            factory.clone(),
-        )));
 
         let default_local =
             resolve_default_local_directory(settings.default_local_scp_directory.as_deref());
@@ -310,26 +400,15 @@ impl FrostSshApp {
             terminal_tabs: Vec::new(),
             active_terminal_idx: 0,
             scp: ScpPaneState {
-                service: scp_service,
+                sessions: HashMap::new(),
                 selected_host_id: None,
                 protocol: settings.default_transfer_protocol,
-                connected: false,
-                sftp_available: false,
-                connected_host_name: String::new(),
-                busy: false,
                 local_dir: default_local.clone(),
                 local_path_input: default_local.to_string_lossy().into_owned(),
                 applied_default_local_dir: default_local.clone(),
                 local_entries: Vec::new(),
                 selected_local: HashSet::new(),
-                remote_dir: "/".to_string(),
-                remote_path_input: String::new(),
-                remote_entries: Vec::new(),
-                selected_remote: HashSet::new(),
-                status_text: "Ready.".to_string(),
-                detail_text: String::new(),
-                progress_fraction: 0.0,
-                transfer_cancel: None,
+                idle_status_text: "Ready.".to_string(),
                 drag_local: None,
                 drag_remote: None,
                 events_tx: scp_tx,
@@ -363,8 +442,8 @@ impl FrostSshApp {
     }
 
     /// Counts currently live SSH connections across terminals, SCP/SFTP, and tunnels,
-    /// returning `(active_terminals, scp_connected, active_tunnels)`.
-    fn active_connection_counts(&self) -> (usize, bool, usize) {
+    /// returning `(active_terminals, active_scp_sessions, active_tunnels)`.
+    fn active_connection_counts(&self) -> (usize, usize, usize) {
         let active_terminals = self
             .terminal_tabs
             .iter()
@@ -375,15 +454,15 @@ impl FrostSshApp {
                 )
             })
             .count();
-        let scp_connected = self.scp.connected;
+        let scp_sessions = self.scp.connected_sessions_count();
         let active_tunnels = self.tunnel_manager.active_count();
-        (active_terminals, scp_connected, active_tunnels)
+        (active_terminals, scp_sessions, active_tunnels)
     }
 
     /// Returns `true` if at least one terminal, SCP/SFTP session, or SSH tunnel is active.
     fn has_active_ssh_connections(&self) -> bool {
         let (terms, scp, tunnels) = self.active_connection_counts();
-        terms > 0 || scp || tunnels > 0
+        terms > 0 || scp > 0 || tunnels > 0
     }
 
     /// Renders the exit confirmation modal triggered when the user attempts to close
@@ -413,11 +492,20 @@ impl FrostSshApp {
                     let plural = if terms == 1 { "session" } else { "sessions" };
                     ui.label(RichText::new(format!("• {terms} active terminal {plural}")).strong());
                 }
-                if scp {
+                if scp > 0 {
+                    let mut names: Vec<&str> = self
+                        .scp
+                        .sessions
+                        .values()
+                        .filter(|s| s.connected)
+                        .map(|s| s.host_name.as_str())
+                        .collect();
+                    names.sort_unstable();
+                    let plural = if scp == 1 { "session" } else { "sessions" };
                     ui.label(
                         RichText::new(format!(
-                            "• 1 active SCP/SFTP session ({})",
-                            self.scp.connected_host_name
+                            "• {scp} active SCP/SFTP {plural} ({})",
+                            names.join(", ")
                         ))
                         .strong(),
                     );
@@ -608,15 +696,89 @@ impl FrostSshApp {
 
     // --- SCP / SFTP Operations ---
 
-    /// Switches to [`NavPage::Scp`], selects `host` and its preferred protocol, and either
-    /// prompts for missing runtime credentials or connects immediately.
+    /// Returns `true` if `host_id` currently has an open connected terminal tab.
+    pub fn is_host_connected_in_terminal(&self, host_id: Uuid) -> bool {
+        self.terminal_tabs
+            .iter()
+            .any(|t| t.host.id == host_id && t.state == SessionConnectionState::Connected)
+    }
+
+    /// Looks up cached runtime credentials from a connected terminal tab for `host_id`, if any.
+    fn cached_terminal_creds_for_host(&self, host_id: Uuid) -> Option<RuntimeCredentials> {
+        self.terminal_tabs
+            .iter()
+            .find(|t| t.host.id == host_id && t.state == SessionConnectionState::Connected)
+            .and_then(|t| t.runtime_creds.clone())
+    }
+
+    /// Switches the SCP Target SSH Host selection to `host`.
+    ///
+    /// - If `host` already has a connected or connecting SCP session, immediately switches the
+    ///   remote browser pane to that host's session while keeping other connected hosts alive.
+    /// - If `host` has no SCP session yet but is connected in an open Terminal tab, automatically
+    ///   initiates an SCP connection (reusing cached terminal credentials when available) so the
+    ///   remote file tree switches seamlessly to `host`.
+    /// - Otherwise, displays `host` as disconnected ready for the user to click Connect.
+    pub fn select_scp_host(&mut self, host: HostProfile) {
+        self.scp.selected_host_id = Some(host.id);
+        self.scp.drag_remote = None;
+
+        if let Some(sess) = self.scp.sessions.get(&host.id) {
+            self.scp.protocol = sess.protocol;
+            return;
+        }
+
+        self.scp.protocol = host.preferred_transfer_protocol;
+        if self.is_host_connected_in_terminal(host.id) {
+            self.connect_selected_scp_host(host);
+        } else {
+            self.scp.idle_status_text = "Ready.".to_string();
+        }
+    }
+
+    /// Switches to [`NavPage::Scp`], selects `host`, and either switches immediately to its
+    /// existing SCP session or connects a new one (prompting for missing runtime credentials
+    /// when not already cached on an open terminal tab).
     pub fn request_open_scp(&mut self, host: HostProfile) {
         self.active_page = NavPage::Scp;
         self.scp.selected_host_id = Some(host.id);
-        self.scp.protocol = host.preferred_transfer_protocol;
+        self.scp.drag_remote = None;
 
-        let needs_pass = self.factory.needs_runtime_password(&host);
-        let needs_key_pass = self.factory.needs_runtime_key_passphrase(&host);
+        if let Some(sess) = self.scp.sessions.get(&host.id) {
+            self.scp.protocol = sess.protocol;
+            if sess.connected || sess.busy {
+                return;
+            }
+        }
+
+        self.scp.protocol = host.preferred_transfer_protocol;
+        self.connect_selected_scp_host(host);
+    }
+
+    /// Connects an SCP/SFTP session for `host` using the currently selected `scp.protocol`,
+    /// preserving any other connected hosts in `scp.sessions`.
+    pub fn connect_selected_scp_host(&mut self, host: HostProfile) {
+        if self
+            .scp
+            .sessions
+            .get(&host.id)
+            .is_some_and(|s| s.connected || s.busy)
+        {
+            return;
+        }
+
+        let cached_creds = self.cached_terminal_creds_for_host(host.id);
+        let needs_pass = self.factory.needs_runtime_password(&host)
+            && cached_creds
+                .as_ref()
+                .and_then(|c| c.password.as_ref())
+                .is_none();
+        let needs_key_pass = self.factory.needs_runtime_key_passphrase(&host)
+            && cached_creds
+                .as_ref()
+                .and_then(|c| c.key_passphrase.as_ref())
+                .is_none();
+
         if needs_pass || needs_key_pass {
             self.pending_cred_prompt = Some(PendingCredentialPrompt {
                 host,
@@ -628,25 +790,44 @@ impl FrostSshApp {
             });
             return;
         }
-        self.connect_scp_with_creds(host, None);
+        self.connect_scp_with_creds(host, cached_creds);
     }
 
-    /// Spawns a background Tokio task to connect `ScpTransferService` to `host` and
-    /// list its initial remote working directory, posting results via `scp.events_tx`.
+    /// Spawns a background Tokio task to connect a per-host `ScpTransferService` to `host`
+    /// and list its initial remote working directory, posting results via `scp.events_tx`.
     fn connect_scp_with_creds(
         &mut self,
         host: HostProfile,
         runtime_creds: Option<RuntimeCredentials>,
     ) {
-        if self.scp.busy {
+        let host_id = host.id;
+        if self.scp.sessions.get(&host_id).is_some_and(|s| s.busy) {
             return;
         }
-        self.scp.busy = true;
-        self.scp.status_text = format!("Connecting to {}...", host.endpoint_display());
-        self.scp.detail_text.clear();
-        self.scp.progress_fraction = 0.0;
 
-        let service = self.scp.service.clone();
+        let service = Arc::new(tokio::sync::Mutex::new(ScpTransferService::new(
+            self.factory.clone(),
+        )));
+        let protocol = self.scp.protocol;
+        let session = ScpHostSession {
+            host_id,
+            host_name: host.name.clone(),
+            service: service.clone(),
+            protocol,
+            connected: false,
+            sftp_available: false,
+            busy: true,
+            remote_dir: "/".to_string(),
+            remote_path_input: String::new(),
+            remote_entries: Vec::new(),
+            selected_remote: HashSet::new(),
+            status_text: format!("Connecting to {}...", host.endpoint_display()),
+            detail_text: String::new(),
+            progress_fraction: 0.0,
+            transfer_cancel: None,
+        };
+        self.scp.sessions.insert(host_id, session);
+
         let tx = self.scp.events_tx.clone();
         let hk_cb = self.make_host_key_callback();
         let ctx = self.egui_ctx.clone();
@@ -660,6 +841,7 @@ impl FrostSshApp {
                     match svc.list_remote_directory(&dir).await {
                         Ok(entries) => {
                             let _ = tx.send(ScpUiEvent::Connected {
+                                host_id,
                                 host_name,
                                 remote_dir: dir,
                                 sftp_available: sftp_avail,
@@ -668,12 +850,14 @@ impl FrostSshApp {
                         }
                         Err(err) => {
                             let _ = tx.send(ScpUiEvent::Connected {
+                                host_id,
                                 host_name,
                                 remote_dir: dir,
                                 sftp_available: sftp_avail,
                                 entries: Vec::new(),
                             });
                             let _ = tx.send(ScpUiEvent::Error {
+                                host_id,
                                 title: "Remote Listing Error".to_string(),
                                 message: format!("{err:#}"),
                             });
@@ -682,6 +866,7 @@ impl FrostSshApp {
                 }
                 Err(err) => {
                     let _ = tx.send(ScpUiEvent::Error {
+                        host_id,
                         title: "SCP Connection Failed".to_string(),
                         message: format!("{err:#}"),
                     });
@@ -693,29 +878,53 @@ impl FrostSshApp {
         });
     }
 
-    /// Disconnects the active SCP/SFTP session asynchronously and emits [`ScpUiEvent::Disconnected`].
+    /// Disconnects the currently selected SCP/SFTP host session asynchronously.
     pub fn scp_disconnect(&mut self) {
-        let service = self.scp.service.clone();
+        if let Some(host_id) = self.scp.selected_host_id {
+            self.scp_disconnect_host(host_id);
+        }
+    }
+
+    /// Disconnects the specified host's SCP/SFTP session asynchronously and emits
+    /// [`ScpUiEvent::Disconnected`].
+    pub fn scp_disconnect_host(&mut self, host_id: Uuid) {
+        let Some(sess) = self.scp.sessions.get_mut(&host_id) else {
+            return;
+        };
+        if let Some(ref cancel) = sess.transfer_cancel {
+            cancel.cancel();
+        }
+        let service = sess.service.clone();
         let tx = self.scp.events_tx.clone();
         let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
             let mut svc = service.lock().await;
             svc.disconnect().await;
-            let _ = tx.send(ScpUiEvent::Disconnected);
+            let _ = tx.send(ScpUiEvent::Disconnected { host_id });
             if let Some(c) = ctx {
                 c.request_repaint();
             }
         });
     }
 
-    /// Lists remote directory `path` asynchronously if connected and not already busy.
+    /// Lists remote directory `path` on the currently selected connected host.
     pub fn scp_list_remote(&mut self, path: String) {
-        if !self.scp.connected || self.scp.busy {
+        if let Some(host_id) = self.scp.selected_host_id {
+            self.scp_list_remote_for_host(host_id, path);
+        }
+    }
+
+    /// Lists remote directory `path` asynchronously for `host_id` if connected and idle.
+    fn scp_list_remote_for_host(&mut self, host_id: Uuid, path: String) {
+        let Some(sess) = self.scp.sessions.get_mut(&host_id) else {
+            return;
+        };
+        if !sess.connected || sess.busy {
             return;
         }
-        self.scp.busy = true;
-        self.scp.status_text = format!("Listing {path}...");
-        let service = self.scp.service.clone();
+        sess.busy = true;
+        sess.status_text = format!("Listing {path}...");
+        let service = sess.service.clone();
         let tx = self.scp.events_tx.clone();
         let ctx = self.egui_ctx.clone();
 
@@ -725,12 +934,14 @@ impl FrostSshApp {
                 Ok(entries) => {
                     let cur = svc.current_remote_directory().to_string();
                     let _ = tx.send(ScpUiEvent::RemoteListed {
+                        host_id,
                         remote_dir: cur,
                         entries,
                     });
                 }
                 Err(err) => {
                     let _ = tx.send(ScpUiEvent::Error {
+                        host_id,
                         title: "Remote Directory Error".to_string(),
                         message: format!("{err:#}"),
                     });
@@ -742,28 +953,40 @@ impl FrostSshApp {
         });
     }
 
-    /// Signals cooperative cancellation on the currently running SCP/SFTP transfer, if any.
+    /// Signals cooperative cancellation on the currently selected host's active transfer, if any.
     pub fn scp_cancel_transfer(&mut self) {
-        if let Some(ref cancel) = self.scp.transfer_cancel {
+        if let Some(sess) = self.scp.active_session_mut()
+            && let Some(ref cancel) = sess.transfer_cancel
+        {
             cancel.cancel();
-            self.scp.status_text = "Cancelling transfer...".to_string();
+            sess.status_text = "Cancelling transfer...".to_string();
         }
     }
 
-    /// Uploads a batch of local files and/or recursive directories to `scp.remote_dir`
-    /// using the selected transfer protocol, streaming progress events back to the UI.
+    /// Uploads a batch of local files and/or recursive directories to the currently selected
+    /// host's remote directory using the selected transfer protocol.
     pub fn scp_upload_items(&mut self, items: Vec<LocalFileItem>) {
-        if !self.scp.connected || self.scp.busy || items.is_empty() {
+        if items.is_empty() {
+            return;
+        }
+        let Some(host_id) = self.scp.selected_host_id else {
+            return;
+        };
+        let proto = self.scp.protocol;
+        let Some(sess) = self.scp.sessions.get_mut(&host_id) else {
+            return;
+        };
+        if !sess.connected || sess.busy {
             return;
         }
         let cancel_tok = TransferCancelToken::new();
-        self.scp.busy = true;
-        self.scp.progress_fraction = 0.0;
-        self.scp.detail_text.clear();
-        self.scp.transfer_cancel = Some(cancel_tok.clone());
-        let proto = self.scp.protocol;
-        let remote_dir = self.scp.remote_dir.clone();
-        let service = self.scp.service.clone();
+        sess.busy = true;
+        sess.protocol = proto;
+        sess.progress_fraction = 0.0;
+        sess.detail_text.clear();
+        sess.transfer_cancel = Some(cancel_tok.clone());
+        let remote_dir = sess.remote_dir.clone();
+        let service = sess.service.clone();
         let tx = self.scp.events_tx.clone();
         let ctx = self.egui_ctx.clone();
 
@@ -771,7 +994,10 @@ impl FrostSshApp {
             let svc = service.lock().await;
             let count = items.len();
             let mut cb = |p: TransferProgress| {
-                let _ = tx.send(ScpUiEvent::Progress(p));
+                let _ = tx.send(ScpUiEvent::Progress {
+                    host_id,
+                    progress: p,
+                });
                 if let Some(ref c) = ctx {
                     c.request_repaint();
                 }
@@ -808,6 +1034,7 @@ impl FrostSshApp {
             match result {
                 Ok(()) => {
                     let _ = tx.send(ScpUiEvent::TransferDone {
+                        host_id,
                         status: format!(
                             "Uploaded {count} item(s) via {} to {remote_dir}.",
                             proto.label()
@@ -818,6 +1045,7 @@ impl FrostSshApp {
                 }
                 Err(_) if cancel_tok.is_cancelled() => {
                     let _ = tx.send(ScpUiEvent::TransferDone {
+                        host_id,
                         status: "Upload cancelled.".to_string(),
                         refresh_local: false,
                         refresh_remote: still_connected,
@@ -825,9 +1053,10 @@ impl FrostSshApp {
                 }
                 Err(err) => {
                     if !still_connected {
-                        let _ = tx.send(ScpUiEvent::Disconnected);
+                        let _ = tx.send(ScpUiEvent::Disconnected { host_id });
                     }
                     let _ = tx.send(ScpUiEvent::Error {
+                        host_id,
                         title: "Upload Failed".to_string(),
                         message: format!("{err:#}"),
                     });
@@ -839,20 +1068,27 @@ impl FrostSshApp {
         });
     }
 
-    /// Downloads a batch of remote files and/or recursive directories into `scp.local_dir`
-    /// using the selected transfer protocol, streaming progress events back to the UI.
-    pub fn scp_download_items(&mut self, items: Vec<RemoteFileEntry>) {
-        if !self.scp.connected || self.scp.busy || items.is_empty() {
+    /// Downloads a batch of remote files and/or recursive directories from `host_id` into
+    /// `scp.local_dir` using the active transfer protocol.
+    pub fn scp_download_items_from_host(&mut self, host_id: Uuid, items: Vec<RemoteFileEntry>) {
+        if items.is_empty() {
+            return;
+        }
+        let proto = self.scp.protocol;
+        let local_dir = self.scp.local_dir.clone();
+        let Some(sess) = self.scp.sessions.get_mut(&host_id) else {
+            return;
+        };
+        if !sess.connected || sess.busy {
             return;
         }
         let cancel_tok = TransferCancelToken::new();
-        self.scp.busy = true;
-        self.scp.progress_fraction = 0.0;
-        self.scp.detail_text.clear();
-        self.scp.transfer_cancel = Some(cancel_tok.clone());
-        let proto = self.scp.protocol;
-        let local_dir = self.scp.local_dir.clone();
-        let service = self.scp.service.clone();
+        sess.busy = true;
+        sess.protocol = proto;
+        sess.progress_fraction = 0.0;
+        sess.detail_text.clear();
+        sess.transfer_cancel = Some(cancel_tok.clone());
+        let service = sess.service.clone();
         let tx = self.scp.events_tx.clone();
         let ctx = self.egui_ctx.clone();
 
@@ -860,7 +1096,10 @@ impl FrostSshApp {
             let svc = service.lock().await;
             let count = items.len();
             let mut cb = |p: TransferProgress| {
-                let _ = tx.send(ScpUiEvent::Progress(p));
+                let _ = tx.send(ScpUiEvent::Progress {
+                    host_id,
+                    progress: p,
+                });
                 if let Some(ref c) = ctx {
                     c.request_repaint();
                 }
@@ -897,6 +1136,7 @@ impl FrostSshApp {
             match result {
                 Ok(()) => {
                     let _ = tx.send(ScpUiEvent::TransferDone {
+                        host_id,
                         status: format!(
                             "Downloaded {count} item(s) via {} to {}.",
                             proto.label(),
@@ -908,6 +1148,7 @@ impl FrostSshApp {
                 }
                 Err(_) if cancel_tok.is_cancelled() => {
                     let _ = tx.send(ScpUiEvent::TransferDone {
+                        host_id,
                         status: "Download cancelled.".to_string(),
                         refresh_local: true,
                         refresh_remote: false,
@@ -915,9 +1156,10 @@ impl FrostSshApp {
                 }
                 Err(err) => {
                     if !still_connected {
-                        let _ = tx.send(ScpUiEvent::Disconnected);
+                        let _ = tx.send(ScpUiEvent::Disconnected { host_id });
                     }
                     let _ = tx.send(ScpUiEvent::Error {
+                        host_id,
                         title: "Download Failed".to_string(),
                         message: format!("{err:#}"),
                     });
@@ -963,7 +1205,12 @@ impl FrostSshApp {
                 }
             }
             Err(err) => {
-                self.scp.status_text = format!("Local directory error: {err}");
+                let msg = format!("Local directory error: {err}");
+                if let Some(sess) = self.scp.active_session_mut() {
+                    sess.status_text = msg;
+                } else {
+                    self.scp.idle_status_text = msg;
+                }
                 return;
             }
         }
@@ -1117,96 +1364,129 @@ impl FrostSshApp {
         }
 
         // Poll SCP/SFTP events
-        let mut refresh_remote_after: Option<String> = None;
+        let mut refresh_remote_after: Vec<(Uuid, String)> = Vec::new();
         let mut refresh_local_after = false;
 
         while let Ok(ev) = self.scp.events_rx.try_recv() {
             match ev {
                 ScpUiEvent::Connected {
+                    host_id,
                     host_name,
                     remote_dir,
                     sftp_available,
                     entries,
                 } => {
-                    self.scp.busy = false;
-                    self.scp.connected = true;
-                    self.scp.sftp_available = sftp_available;
-                    self.scp.connected_host_name = host_name;
-                    self.scp.remote_dir = remote_dir.clone();
-                    self.scp.remote_path_input = remote_dir;
-                    self.scp.remote_entries = entries;
-                    self.scp.selected_remote.clear();
-                    self.scp.status_text = "Connected.".to_string();
-                    self.scp.progress_fraction = 0.0;
+                    if let Some(sess) = self.scp.sessions.get_mut(&host_id) {
+                        sess.busy = false;
+                        sess.connected = true;
+                        sess.sftp_available = sftp_available;
+                        sess.host_name = host_name;
+                        sess.remote_dir = remote_dir.clone();
+                        sess.remote_path_input = remote_dir;
+                        sess.remote_entries = entries;
+                        sess.selected_remote.clear();
+                        sess.status_text = "Connected.".to_string();
+                        sess.progress_fraction = 0.0;
+                    }
                 }
-                ScpUiEvent::Disconnected => {
-                    self.scp.busy = false;
-                    self.scp.connected = false;
-                    self.scp.sftp_available = false;
-                    self.scp.connected_host_name.clear();
-                    self.scp.remote_entries.clear();
-                    self.scp.remote_path_input.clear();
-                    self.scp.selected_remote.clear();
-                    self.scp.status_text = "Disconnected.".to_string();
-                    self.scp.detail_text.clear();
-                    self.scp.progress_fraction = 0.0;
-                    self.scp.transfer_cancel = None;
+                ScpUiEvent::Disconnected { host_id } => {
+                    self.scp.sessions.remove(&host_id);
+                    if self
+                        .scp
+                        .drag_remote
+                        .as_ref()
+                        .is_some_and(|(drag_host, _)| *drag_host == host_id)
+                    {
+                        self.scp.drag_remote = None;
+                    }
+                    if self.scp.selected_host_id == Some(host_id) {
+                        self.scp.idle_status_text = "Disconnected.".to_string();
+                    }
                 }
                 ScpUiEvent::RemoteListed {
+                    host_id,
                     remote_dir,
                     entries,
                 } => {
-                    self.scp.busy = false;
-                    self.scp.remote_dir = remote_dir.clone();
-                    self.scp.remote_path_input = remote_dir;
-                    self.scp.remote_entries = entries;
-                    self.scp.selected_remote.clear();
-                    self.scp.status_text = "Ready.".to_string();
+                    if let Some(sess) = self.scp.sessions.get_mut(&host_id) {
+                        sess.busy = false;
+                        sess.remote_dir = remote_dir.clone();
+                        sess.remote_path_input = remote_dir;
+                        sess.remote_entries = entries;
+                        sess.selected_remote.clear();
+                        sess.status_text = "Ready.".to_string();
+                    }
                 }
-                ScpUiEvent::Progress(p) => {
-                    let verb = if p.is_upload { "Uploading" } else { "Downloading" };
-                    self.scp.progress_fraction = (p.percentage() / 100.0) as f32;
-                    self.scp.status_text =
-                        format!("{verb} ({}): {}", self.scp.protocol.label(), p.file_name);
-                    self.scp.detail_text = format!(
-                        "{} / {} ({:.0}%)",
-                        format_file_size(p.bytes_transferred),
-                        format_file_size(p.total_bytes),
-                        p.percentage()
-                    );
+                ScpUiEvent::Progress {
+                    host_id,
+                    progress: p,
+                } => {
+                    if let Some(sess) = self.scp.sessions.get_mut(&host_id) {
+                        let verb = if p.is_upload { "Uploading" } else { "Downloading" };
+                        sess.progress_fraction = (p.percentage() / 100.0) as f32;
+                        sess.status_text =
+                            format!("{verb} ({}): {}", sess.protocol.label(), p.file_name);
+                        sess.detail_text = format!(
+                            "{} / {} ({:.0}%)",
+                            format_file_size(p.bytes_transferred),
+                            format_file_size(p.total_bytes),
+                            p.percentage()
+                        );
+                    }
                 }
                 ScpUiEvent::TransferDone {
+                    host_id,
                     status,
                     refresh_local,
                     refresh_remote,
                 } => {
-                    self.scp.busy = false;
-                    self.scp.transfer_cancel = None;
-                    self.scp.status_text = status;
-                    if !self.scp.status_text.contains("cancelled") {
-                        self.scp.progress_fraction = 1.0;
+                    if let Some(sess) = self.scp.sessions.get_mut(&host_id) {
+                        sess.busy = false;
+                        sess.transfer_cancel = None;
+                        sess.status_text = status;
+                        if !sess.status_text.contains("cancelled") {
+                            sess.progress_fraction = 1.0;
+                        }
+                        if refresh_remote {
+                            refresh_remote_after.push((host_id, sess.remote_dir.clone()));
+                        }
                     }
                     if refresh_local {
                         refresh_local_after = true;
                     }
-                    if refresh_remote {
-                        refresh_remote_after = Some(self.scp.remote_dir.clone());
-                    }
                 }
                 ScpUiEvent::OperationDone {
+                    host_id,
                     status,
                     refresh_remote,
                 } => {
-                    self.scp.busy = false;
-                    self.scp.status_text = status;
-                    if refresh_remote {
-                        refresh_remote_after = Some(self.scp.remote_dir.clone());
+                    if let Some(sess) = self.scp.sessions.get_mut(&host_id) {
+                        sess.busy = false;
+                        sess.status_text = status;
+                        if refresh_remote {
+                            refresh_remote_after.push((host_id, sess.remote_dir.clone()));
+                        }
                     }
                 }
-                ScpUiEvent::Error { title, message } => {
-                    self.scp.busy = false;
-                    self.scp.transfer_cancel = None;
-                    self.scp.status_text = format!("Error: {message}");
+                ScpUiEvent::Error {
+                    host_id,
+                    title,
+                    message,
+                } => {
+                    let remove_session = if let Some(sess) = self.scp.sessions.get_mut(&host_id) {
+                        sess.busy = false;
+                        sess.transfer_cancel = None;
+                        sess.status_text = format!("Error: {message}");
+                        !sess.connected
+                    } else {
+                        false
+                    };
+                    if remove_session {
+                        self.scp.sessions.remove(&host_id);
+                        if self.scp.selected_host_id == Some(host_id) {
+                            self.scp.idle_status_text = format!("Error: {message}");
+                        }
+                    }
                     self.show_message(&title, &message);
                 }
             }
@@ -1217,12 +1497,15 @@ impl FrostSshApp {
             let dir = self.scp.local_dir.clone();
             self.load_local_directory(dir);
         }
-        if let Some(rdir) = refresh_remote_after {
-            self.scp_list_remote(rdir);
+        for (host_id, rdir) in refresh_remote_after {
+            self.scp_list_remote_for_host(host_id, rdir);
         }
 
         // Keep frames ticking at ~20 FPS while background SSH activity is live.
-        if any_terminal_active || self.scp.busy || self.tunnel_manager.active_count() > 0 {
+        if any_terminal_active
+            || self.scp.any_session_busy()
+            || self.tunnel_manager.active_count() > 0
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
@@ -2033,6 +2316,12 @@ impl FrostSshApp {
     fn execute_confirm_action(&mut self, action: ConfirmAction) {
         match action {
             ConfirmAction::DeleteHost(id) => {
+                if self.scp.sessions.contains_key(&id) {
+                    self.scp_disconnect_host(id);
+                }
+                if self.scp.selected_host_id == Some(id) {
+                    self.scp.selected_host_id = None;
+                }
                 let _ = self.vault.delete_host(id);
             }
             ConfirmAction::DeleteCredential(id) => {
@@ -2066,12 +2355,15 @@ impl FrostSshApp {
                 let dir = self.scp.local_dir.clone();
                 self.load_local_directory(dir);
             }
-            ConfirmAction::DeleteRemoteEntries(entries) => {
-                if !self.scp.connected || self.scp.busy {
+            ConfirmAction::DeleteRemoteEntries(host_id, entries) => {
+                let Some(sess) = self.scp.sessions.get_mut(&host_id) else {
+                    return;
+                };
+                if !sess.connected || sess.busy {
                     return;
                 }
-                self.scp.busy = true;
-                let service = self.scp.service.clone();
+                sess.busy = true;
+                let service = sess.service.clone();
                 let tx = self.scp.events_tx.clone();
                 let ctx = self.egui_ctx.clone();
                 self.rt.spawn(async move {
@@ -2079,6 +2371,7 @@ impl FrostSshApp {
                     for entry in entries {
                         if let Err(err) = svc.delete_remote_entry(&entry).await {
                             let _ = tx.send(ScpUiEvent::Error {
+                                host_id,
                                 title: "Remote Delete Failed".to_string(),
                                 message: format!("{err:#}"),
                             });
@@ -2089,6 +2382,7 @@ impl FrostSshApp {
                         }
                     }
                     let _ = tx.send(ScpUiEvent::OperationDone {
+                        host_id,
                         status: "Deleted remote item(s).".to_string(),
                         refresh_remote: true,
                     });
@@ -2116,11 +2410,14 @@ impl FrostSshApp {
                     self.load_local_directory(dir);
                 }
             }
-            TextInputAction::NewRemoteFolder => {
-                if self.scp.connected && !self.scp.busy {
-                    self.scp.busy = true;
-                    let target = combine_remote_path(&self.scp.remote_dir, &value);
-                    let service = self.scp.service.clone();
+            TextInputAction::NewRemoteFolder(host_id) => {
+                if let Some(sess) = self.scp.sessions.get_mut(&host_id)
+                    && sess.connected
+                    && !sess.busy
+                {
+                    sess.busy = true;
+                    let target = combine_remote_path(&sess.remote_dir, &value);
+                    let service = sess.service.clone();
                     let tx = self.scp.events_tx.clone();
                     let ctx = self.egui_ctx.clone();
                     self.rt.spawn(async move {
@@ -2128,12 +2425,14 @@ impl FrostSshApp {
                         match svc.create_remote_directory(&target).await {
                             Ok(()) => {
                                 let _ = tx.send(ScpUiEvent::OperationDone {
+                                    host_id,
                                     status: format!("Created remote folder {target}."),
                                     refresh_remote: true,
                                 });
                             }
                             Err(err) => {
                                 let _ = tx.send(ScpUiEvent::Error {
+                                    host_id,
                                     title: "Create Folder Failed".to_string(),
                                     message: format!("{err:#}"),
                                 });
@@ -2145,11 +2444,14 @@ impl FrostSshApp {
                     });
                 }
             }
-            TextInputAction::RenameRemote(entry) => {
-                if self.scp.connected && !self.scp.busy {
-                    self.scp.busy = true;
-                    let new_path = combine_remote_path(&self.scp.remote_dir, &value);
-                    let service = self.scp.service.clone();
+            TextInputAction::RenameRemote(host_id, entry) => {
+                if let Some(sess) = self.scp.sessions.get_mut(&host_id)
+                    && sess.connected
+                    && !sess.busy
+                {
+                    sess.busy = true;
+                    let new_path = combine_remote_path(&sess.remote_dir, &value);
+                    let service = sess.service.clone();
                     let tx = self.scp.events_tx.clone();
                     let ctx = self.egui_ctx.clone();
                     self.rt.spawn(async move {
@@ -2157,12 +2459,14 @@ impl FrostSshApp {
                         match svc.rename_remote_entry(&entry.full_path, &new_path).await {
                             Ok(()) => {
                                 let _ = tx.send(ScpUiEvent::OperationDone {
+                                    host_id,
                                     status: format!("Renamed to {value}."),
                                     refresh_remote: true,
                                 });
                             }
                             Err(err) => {
                                 let _ = tx.send(ScpUiEvent::Error {
+                                    host_id,
                                     title: "Rename Failed".to_string(),
                                     message: format!("{err:#}"),
                                 });
@@ -2174,10 +2478,13 @@ impl FrostSshApp {
                     });
                 }
             }
-            TextInputAction::ChmodRemote(entry) => {
-                if self.scp.connected && !self.scp.busy {
-                    self.scp.busy = true;
-                    let service = self.scp.service.clone();
+            TextInputAction::ChmodRemote(host_id, entry) => {
+                if let Some(sess) = self.scp.sessions.get_mut(&host_id)
+                    && sess.connected
+                    && !sess.busy
+                {
+                    sess.busy = true;
+                    let service = sess.service.clone();
                     let tx = self.scp.events_tx.clone();
                     let ctx = self.egui_ctx.clone();
                     self.rt.spawn(async move {
@@ -2185,12 +2492,17 @@ impl FrostSshApp {
                         match svc.change_remote_permissions(&entry.full_path, &value).await {
                             Ok(()) => {
                                 let _ = tx.send(ScpUiEvent::OperationDone {
-                                    status: format!("Updated permissions of {} to {value}.", entry.name),
+                                    host_id,
+                                    status: format!(
+                                        "Updated permissions of {} to {value}.",
+                                        entry.name
+                                    ),
                                     refresh_remote: true,
                                 });
                             }
                             Err(err) => {
                                 let _ = tx.send(ScpUiEvent::Error {
+                                    host_id,
                                     title: "Permissions Failed".to_string(),
                                     message: format!("{err:#}"),
                                 });
@@ -2227,6 +2539,7 @@ impl eframe::App for FrostSshApp {
         }
 
         let term_count = self.terminal_tabs.len();
+        let scp_count = self.scp.connected_sessions_count();
         let tunnel_count = self.tunnel_manager.active_count();
 
         // --- Left Windows 11 NavigationView Sidebar ---
@@ -2275,7 +2588,12 @@ impl eframe::App for FrostSshApp {
                         "Terminal",
                         (term_count > 0).then_some(term_count),
                     ),
-                    (NavPage::Scp, icons::TRANSFER, "SCP Transfer", None),
+                    (
+                        NavPage::Scp,
+                        icons::TRANSFER,
+                        "SCP Transfer",
+                        (scp_count > 0).then_some(scp_count),
+                    ),
                     (
                         NavPage::Tunnels,
                         icons::TUNNEL,
@@ -2356,11 +2674,18 @@ impl eframe::App for FrostSshApp {
         }
 
         // Block on the shared Tokio runtime briefly so remote SSH channels receive clean disconnects.
-        let scp = self.scp.service.clone();
+        let scp_services: Vec<Arc<tokio::sync::Mutex<ScpTransferService>>> = self
+            .scp
+            .sessions
+            .values()
+            .map(|s| s.service.clone())
+            .collect();
         let tm = self.tunnel_manager.clone();
         self.rt.block_on(async move {
-            let mut svc = scp.lock().await;
-            svc.disconnect().await;
+            for scp in scp_services {
+                let mut svc = scp.lock().await;
+                svc.disconnect().await;
+            }
             tm.stop_all().await;
         });
     }
@@ -2457,4 +2782,231 @@ fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let size = [img.width() as usize, img.height() as usize];
     let color_image = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
     Some(ctx.load_texture("frostssh_logo", color_image, egui::TextureOptions::LINEAR))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_app() -> FrostSshApp {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let temp_path = std::env::temp_dir().join(format!(
+            "frostssh_scp_switch_test_{}.json",
+            Uuid::new_v4()
+        ));
+        let vault = Arc::new(VaultService::new(Some(temp_path), None));
+        let factory = Arc::new(SshConnectionFactory::new(vault.clone()));
+        let tunnel_manager = Arc::new(TunnelManagerService::new(vault.clone(), factory.clone()));
+        let (scp_tx, scp_rx) = mpsc::unbounded_channel();
+        let (hk_tx, hk_rx) = mpsc::unbounded_channel();
+        let (notify_tx, notify_rx) = mpsc::unbounded_channel();
+
+        FrostSshApp {
+            rt,
+            vault,
+            factory,
+            keygen: SshKeyGeneratorService::new(),
+            tunnel_manager,
+            active_page: NavPage::Scp,
+            logo_texture: None,
+            quick_host: String::new(),
+            quick_port: 22,
+            quick_user: "root".to_string(),
+            quick_term: "xterm-256color".to_string(),
+            hosts_search: String::new(),
+            secrets_tab: 0,
+            terminal_tabs: Vec::new(),
+            active_terminal_idx: 0,
+            scp: ScpPaneState {
+                sessions: HashMap::new(),
+                selected_host_id: None,
+                protocol: TransferProtocol::Scp,
+                local_dir: PathBuf::from("."),
+                local_path_input: ".".to_string(),
+                applied_default_local_dir: PathBuf::from("."),
+                local_entries: Vec::new(),
+                selected_local: HashSet::new(),
+                idle_status_text: "Ready.".to_string(),
+                drag_local: None,
+                drag_remote: None,
+                events_tx: scp_tx,
+                events_rx: scp_rx,
+            },
+            modal: None,
+            show_exit_confirm: false,
+            allow_close: false,
+            pending_cred_prompt: None,
+            pending_host_key: None,
+            host_key_tx: hk_tx,
+            host_key_rx: hk_rx,
+            ui_notify_tx: notify_tx,
+            ui_notify_rx: notify_rx,
+            egui_ctx: None,
+        }
+    }
+
+    fn make_remote_file(dir: &str, name: &str) -> RemoteFileEntry {
+        RemoteFileEntry {
+            name: name.to_string(),
+            full_path: format!("{dir}/{name}"),
+            is_directory: false,
+            size_bytes: 128,
+            modified_at: None,
+            permissions: "-rw-r--r--".to_string(),
+        }
+    }
+
+    fn insert_connected_session(
+        app: &mut FrostSshApp,
+        host: &HostProfile,
+        remote_dir: &str,
+        files: &[&str],
+        proto: TransferProtocol,
+    ) {
+        let entries = files
+            .iter()
+            .map(|f| make_remote_file(remote_dir, f))
+            .collect();
+        app.scp.sessions.insert(
+            host.id,
+            ScpHostSession {
+                host_id: host.id,
+                host_name: host.name.clone(),
+                service: Arc::new(tokio::sync::Mutex::new(ScpTransferService::new(
+                    app.factory.clone(),
+                ))),
+                protocol: proto,
+                connected: true,
+                sftp_available: true,
+                busy: false,
+                remote_dir: remote_dir.to_string(),
+                remote_path_input: remote_dir.to_string(),
+                remote_entries: entries,
+                selected_remote: HashSet::new(),
+                status_text: "Connected.".to_string(),
+                detail_text: String::new(),
+                progress_fraction: 0.0,
+                transfer_cancel: None,
+            },
+        );
+    }
+
+    #[test]
+    fn switching_between_connected_scp_hosts_switches_remote_file_tree() {
+        let mut app = make_test_app();
+
+        let host_a = HostProfile {
+            id: Uuid::new_v4(),
+            name: "kestra.frost.local".to_string(),
+            hostname: "kestra.frost.local".to_string(),
+            preferred_transfer_protocol: TransferProtocol::Scp,
+            ..Default::default()
+        };
+        let host_b = HostProfile {
+            id: Uuid::new_v4(),
+            name: "pi-hole.frost.local".to_string(),
+            hostname: "pi-hole.frost.local".to_string(),
+            preferred_transfer_protocol: TransferProtocol::Sftp,
+            ..Default::default()
+        };
+        let host_c = HostProfile {
+            id: Uuid::new_v4(),
+            name: "unconnected.local".to_string(),
+            hostname: "unconnected.local".to_string(),
+            preferred_transfer_protocol: TransferProtocol::Scp,
+            ..Default::default()
+        };
+
+        insert_connected_session(
+            &mut app,
+            &host_a,
+            "/home/kestra",
+            &["alpha.txt", "docker-compose.yml"],
+            TransferProtocol::Scp,
+        );
+        insert_connected_session(
+            &mut app,
+            &host_b,
+            "/etc/pihole",
+            &["pihole.toml", "gravity.db"],
+            TransferProtocol::Sftp,
+        );
+
+        // Select Host A -> active remote tree belongs to Host A.
+        app.select_scp_host(host_a.clone());
+        assert!(app.scp.is_active_connected());
+        assert_eq!(app.scp.protocol, TransferProtocol::Scp);
+        let sess_a = app.scp.active_session().unwrap();
+        assert_eq!(sess_a.host_name, "kestra.frost.local");
+        assert_eq!(sess_a.remote_dir, "/home/kestra");
+        assert_eq!(
+            sess_a
+                .remote_entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha.txt", "docker-compose.yml"]
+        );
+
+        // Switch to Host B -> active remote tree immediately switches to Host B while Host A stays connected.
+        app.select_scp_host(host_b.clone());
+        assert!(app.scp.is_active_connected());
+        assert_eq!(app.scp.connected_sessions_count(), 2);
+        assert_eq!(app.scp.protocol, TransferProtocol::Sftp);
+        let sess_b = app.scp.active_session().unwrap();
+        assert_eq!(sess_b.host_name, "pi-hole.frost.local");
+        assert_eq!(sess_b.remote_dir, "/etc/pihole");
+        assert_eq!(
+            sess_b
+                .remote_entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pihole.toml", "gravity.db"]
+        );
+
+        // Switch to disconnected Host C -> active view is disconnected, but A & B stay connected.
+        app.select_scp_host(host_c.clone());
+        assert!(!app.scp.is_active_connected());
+        assert!(app.scp.active_session().is_none());
+        assert_eq!(app.scp.connected_sessions_count(), 2);
+
+        // Switch back to Host A -> Host A's remote file tree is still intact.
+        app.select_scp_host(host_a.clone());
+        assert!(app.scp.is_active_connected());
+        let sess_a_again = app.scp.active_session().unwrap();
+        assert_eq!(sess_a_again.remote_dir, "/home/kestra");
+        assert_eq!(sess_a_again.remote_entries.len(), 2);
+
+        // Background RemoteListed event for Host B updates only Host B without disturbing Host A.
+        app.scp
+            .events_tx
+            .send(ScpUiEvent::RemoteListed {
+                host_id: host_b.id,
+                remote_dir: "/var/log".to_string(),
+                entries: vec![make_remote_file("/var/log", "pihole.log")],
+            })
+            .unwrap();
+        let ctx = egui::Context::default();
+        app.poll_background_events(&ctx);
+
+        assert_eq!(app.scp.active_session().unwrap().remote_dir, "/home/kestra");
+        assert_eq!(app.scp.sessions[&host_b.id].remote_dir, "/var/log");
+        assert_eq!(app.scp.sessions[&host_b.id].remote_entries[0].name, "pihole.log");
+
+        // Disconnecting Host B leaves Host A connected and active.
+        app.scp
+            .events_tx
+            .send(ScpUiEvent::Disconnected { host_id: host_b.id })
+            .unwrap();
+        app.poll_background_events(&ctx);
+        assert_eq!(app.scp.connected_sessions_count(), 1);
+        assert!(app.scp.is_active_connected());
+        assert_eq!(app.scp.active_session().unwrap().host_id, host_a.id);
+    }
 }

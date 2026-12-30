@@ -3,7 +3,7 @@
 //! Provides a top Quick Connect bar for ad-hoc SSH sessions, a live search box
 //! paired with a persisted view-mode switcher (List, Compact, and responsive
 //! Tiles), and saved host profile cards with Terminal, SCP, Edit, and Delete
-//! actions (plus double-click-to-connect in List and Compact modes).
+//! actions (plus double-click-to-connect across all view modes).
 
 use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2};
 use frostssh_core::{AuthMethodType, HostProfile, HostsViewMode, TerminalTypeCatalog};
@@ -528,128 +528,32 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                     // Compute how many 286 px tiles fit across the available width (at least 1).
                     let avail_w = ui.available_width();
                     let tile_w = 286.0_f32;
-                    let cols = ((avail_w / (tile_w + 10.0)).floor() as usize).max(1);
+                    let spacing = 12.0_f32;
+                    let cols = (((avail_w + spacing) / (tile_w + spacing)).floor() as usize).max(1);
 
-                    egui::Grid::new("hosts_tiles_grid")
-                        .spacing([12.0, 12.0])
-                        .show(ui, |ui| {
-                            for (idx, h) in filtered.iter().enumerate() {
+                    // Lay out explicit top-aligned rows instead of `egui::Grid` (whose cells
+                    // default to a horizontal layout and caused tile sections to stack sideways
+                    // and overlap).
+                    for (row_idx, row_hosts) in filtered.chunks(cols).enumerate() {
+                        if row_idx > 0 {
+                            ui.add_space(spacing);
+                        }
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = spacing;
+                            for h in row_hosts {
                                 let auth = build_auth_summary(h);
-                                Frame::NONE
-                                    .fill(t.card_bg)
-                                    .stroke(Stroke::new(1.0_f32, t.card_stroke))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(Margin::same(14))
-                                    .show(ui, |ui| {
-                                        // Lock both min and max width (tile_w minus 2*14 px padding)
-                                        // so every grid cell maintains identical width regardless of text length.
-                                        let inner = tile_w - 28.0;
-                                        ui.set_min_width(inner);
-                                        ui.set_max_width(inner);
-
-                                        // Top row: avatar + name + badges
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 10.0;
-                                            icon_avatar(ui, icons::SERVER, 36.0, 16.0);
-                                            ui.vertical(|ui| {
-                                                ui.spacing_mut().item_spacing.y = 3.0;
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&h.name)
-                                                            .size(14.5)
-                                                            .strong()
-                                                            .color(t.text_primary),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                                    badge_pill(
-                                                        ui,
-                                                        &h.group,
-                                                        t.pill_bg,
-                                                        t.pill_fg,
-                                                        false,
-                                                    );
-                                                    badge_pill(
-                                                        ui,
-                                                        &h.terminal_type,
-                                                        t.pill_bg,
-                                                        t.pill_fg,
-                                                        true,
-                                                    );
-                                                });
-                                            });
-                                        });
-
-                                        ui.add_space(10.0);
-
-                                        // Middle row: endpoint + auth
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(h.endpoint_display())
-                                                    .monospace()
-                                                    .size(12.0)
-                                                    .color(t.text_secondary),
-                                            )
-                                            .truncate(),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(auth)
-                                                    .size(11.5)
-                                                    .color(t.text_tertiary),
-                                            )
-                                            .truncate(),
-                                        );
-
-                                        ui.add_space(10.0);
-
-                                        // Bottom row: actions
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            if accent_button(ui, Some(icons::TERMINAL), "Terminal")
-                                                .clicked()
-                                            {
-                                                action_terminal = Some((*h).clone());
-                                            }
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                                    if icon_button(
-                                                        ui,
-                                                        icons::DELETE,
-                                                        "Delete Host",
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        action_delete = Some((*h).clone());
-                                                    }
-                                                    if icon_button(ui, icons::EDIT, "Edit Host")
-                                                        .clicked()
-                                                    {
-                                                        action_edit = Some((*h).clone());
-                                                    }
-                                                    if icon_button(
-                                                        ui,
-                                                        icons::TRANSFER,
-                                                        "Open SCP File Transfer",
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        action_scp = Some((*h).clone());
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    });
-
-                                if (idx + 1) % cols == 0 {
-                                    ui.end_row();
+                                match render_host_tile(ui, &t, h, &auth, tile_w) {
+                                    Some(TileAction::Terminal) => {
+                                        action_terminal = Some((*h).clone());
+                                    }
+                                    Some(TileAction::Scp) => action_scp = Some((*h).clone()),
+                                    Some(TileAction::Edit) => action_edit = Some((*h).clone()),
+                                    Some(TileAction::Delete) => action_delete = Some((*h).clone()),
+                                    None => {}
                                 }
                             }
                         });
+                    }
                 }
             });
 
@@ -689,5 +593,336 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
             settings.default_transfer_protocol,
             settings.default_keep_alive_seconds,
         )));
+    }
+}
+
+/// Action triggered by interacting with a host card in Tile view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TileAction {
+    Terminal,
+    Scp,
+    Edit,
+    Delete,
+}
+
+/// Bounding rects captured for verifying tile layout geometry in tests.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct TileRects {
+    card: egui::Rect,
+    header: egui::Rect,
+    middle: egui::Rect,
+    actions: egui::Rect,
+    terminal_btn: egui::Rect,
+    scp_btn: egui::Rect,
+    edit_btn: egui::Rect,
+    delete_btn: egui::Rect,
+}
+
+/// Renders a single fixed-width host tile card with vertically stacked header,
+/// endpoint/auth metadata, and action bar.
+fn render_host_tile(
+    ui: &mut egui::Ui,
+    t: &FluentTokens,
+    h: &HostProfile,
+    auth: &str,
+    tile_w: f32,
+) -> Option<TileAction> {
+    let (action, ..) = render_host_tile_with_rects(ui, t, h, auth, tile_w);
+    action
+}
+
+fn render_host_tile_with_rects(
+    ui: &mut egui::Ui,
+    t: &FluentTokens,
+    h: &HostProfile,
+    auth: &str,
+    tile_w: f32,
+) -> (
+    Option<TileAction>,
+    egui::Rect,
+    egui::Rect,
+    egui::Rect,
+    egui::Rect,
+    egui::Rect,
+    egui::Rect,
+    egui::Rect,
+    egui::Rect,
+) {
+    let mut action = None;
+    let mut header_rect = egui::Rect::NOTHING;
+    let mut middle_rect = egui::Rect::NOTHING;
+    let mut actions_rect = egui::Rect::NOTHING;
+    let mut terminal_rect = egui::Rect::NOTHING;
+    let mut scp_rect = egui::Rect::NOTHING;
+    let mut edit_rect = egui::Rect::NOTHING;
+    let mut delete_rect = egui::Rect::NOTHING;
+
+    // Subtract left+right inner margin (14 px * 2) and border stroke (1 px * 2)
+    // so the outer Frame occupies exactly `tile_w` pixels.
+    let inner_w = tile_w - 30.0;
+    let card_resp = Frame::NONE
+        .fill(t.card_bg)
+        .stroke(Stroke::new(1.0_f32, t.card_stroke))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            // Explicitly enter a vertical top-down layout so the header, metadata,
+            // and action rows stack vertically even when the tile sits inside a
+            // horizontal row container.
+            ui.vertical(|ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                // Top row: avatar + name + badges
+                header_rect = ui
+                    .horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        icon_avatar(ui, icons::SERVER, 36.0, 16.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&h.name)
+                                        .size(14.5)
+                                        .strong()
+                                        .color(t.text_primary),
+                                )
+                                .truncate(),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                                badge_pill(ui, &h.group, t.pill_bg, t.pill_fg, false);
+                                badge_pill(ui, &h.terminal_type, t.pill_bg, t.pill_fg, true);
+                            });
+                        });
+                    })
+                    .response
+                    .rect;
+
+                ui.add_space(10.0);
+
+                // Middle row: endpoint + auth
+                middle_rect = ui
+                    .vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(h.endpoint_display())
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(t.text_secondary),
+                            )
+                            .truncate(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(auth).size(11.5).color(t.text_tertiary),
+                            )
+                            .truncate(),
+                        );
+                    })
+                    .response
+                    .rect;
+
+                ui.add_space(12.0);
+
+                // Bottom row: actions
+                actions_rect = ui
+                    .horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let term_resp = accent_button(ui, Some(icons::TERMINAL), "Terminal")
+                            .on_hover_text("Open SSH Terminal");
+                        terminal_rect = term_resp.rect;
+                        if term_resp.clicked() {
+                            action = Some(TileAction::Terminal);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let del_resp = icon_button(ui, icons::DELETE, "Delete Host");
+                            delete_rect = del_resp.rect;
+                            if del_resp.clicked() {
+                                action = Some(TileAction::Delete);
+                            }
+                            let edit_resp = icon_button(ui, icons::EDIT, "Edit Host");
+                            edit_rect = edit_resp.rect;
+                            if edit_resp.clicked() {
+                                action = Some(TileAction::Edit);
+                            }
+                            let scp_resp =
+                                icon_button(ui, icons::TRANSFER, "Open SCP File Transfer");
+                            scp_rect = scp_resp.rect;
+                            if scp_resp.clicked() {
+                                action = Some(TileAction::Scp);
+                            }
+                        });
+                    })
+                    .response
+                    .rect;
+            });
+        })
+        .response;
+
+    if action.is_none() && card_resp.interact(Sense::click()).double_clicked() {
+        action = Some(TileAction::Terminal);
+    }
+
+    (
+        action,
+        card_resp.rect,
+        header_rect,
+        middle_rect,
+        actions_rect,
+        terminal_rect,
+        scp_rect,
+        edit_rect,
+        delete_rect,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{apply_app_theme, configure_terminal_fonts};
+
+    fn sample_host(name: &str, hostname: &str) -> HostProfile {
+        HostProfile {
+            id: Uuid::new_v4(),
+            name: name.to_string(),
+            group: "Home Lab".to_string(),
+            hostname: hostname.to_string(),
+            port: 22,
+            username: "bfrost".to_string(),
+            terminal_type: "xterm-256color".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tile_view_sections_stack_vertically_and_buttons_do_not_overlap() {
+        let ctx = egui::Context::default();
+        apply_app_theme(&ctx, "Dark");
+        configure_terminal_fonts(&ctx, "Cascadia Mono");
+
+        let mut long_host = sample_host(
+            "very-long-production-cluster-node-01.internal.example.com",
+            "very-long-production-cluster-node-01.internal.example.com",
+        );
+        long_host.username = "administrator-service-account".to_string();
+        long_host.group = "Production Infrastructure".to_string();
+
+        let hosts = [
+            sample_host("kestra.frost.local", "kestra.frost.local"),
+            sample_host("pi-hole.frost.local", "pi-hole.frost.local"),
+            long_host,
+        ];
+
+        let mut raw_input = egui::RawInput::default();
+        raw_input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            Vec2::new(1000.0, 600.0),
+        ));
+
+        let mut collected: Vec<TileRects> = Vec::new();
+        let _ = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let t = FluentTokens::for_ui(ui);
+                let tile_w = 286.0_f32;
+                let spacing = 12.0_f32;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = spacing;
+                    for h in &hosts {
+                        let (
+                            _,
+                            card,
+                            header,
+                            middle,
+                            actions,
+                            terminal_btn,
+                            scp_btn,
+                            edit_btn,
+                            delete_btn,
+                        ) = render_host_tile_with_rects(ui, &t, h, "Key: homelab-ed25519", tile_w);
+                        collected.push(TileRects {
+                            card,
+                            header,
+                            middle,
+                            actions,
+                            terminal_btn,
+                            scp_btn,
+                            edit_btn,
+                            delete_btn,
+                        });
+                    }
+                });
+            });
+        });
+
+        assert_eq!(collected.len(), 3);
+
+        for (i, r) in collected.iter().enumerate() {
+            // Card matches target width (within 1.5 px rounding).
+            assert!(
+                (r.card.width() - 286.0).abs() <= 1.5,
+                "tile {i} width should be ~286, got {}",
+                r.card.width()
+            );
+
+            // Header, middle metadata, and bottom action bar must stack vertically with no overlap.
+            assert!(
+                r.header.bottom() < r.middle.top(),
+                "tile {i} header ({:?}) overlaps middle ({:?})",
+                r.header,
+                r.middle
+            );
+            assert!(
+                r.middle.bottom() < r.actions.top(),
+                "tile {i} middle ({:?}) overlaps actions ({:?})",
+                r.middle,
+                r.actions
+            );
+
+            // Action buttons must sit left-to-right with zero overlap and stay inside the card.
+            assert!(
+                r.terminal_btn.right() < r.scp_btn.left(),
+                "tile {i} Terminal ({:?}) overlaps SCP ({:?})",
+                r.terminal_btn,
+                r.scp_btn
+            );
+            assert!(
+                r.scp_btn.right() < r.edit_btn.left(),
+                "tile {i} SCP ({:?}) overlaps Edit ({:?})",
+                r.scp_btn,
+                r.edit_btn
+            );
+            assert!(
+                r.edit_btn.right() < r.delete_btn.left(),
+                "tile {i} Edit ({:?}) overlaps Delete ({:?})",
+                r.edit_btn,
+                r.delete_btn
+            );
+            assert!(
+                r.terminal_btn.left() >= r.card.left() && r.delete_btn.right() <= r.card.right(),
+                "tile {i} buttons extend outside card ({:?})",
+                r.card
+            );
+        }
+
+        // Adjacent tiles in the same row must align at the top and not overlap horizontally.
+        for pair in collected.windows(2) {
+            assert!(
+                (pair[0].card.top() - pair[1].card.top()).abs() <= 0.5,
+                "tiles in the same row should share top Y: {} vs {}",
+                pair[0].card.top(),
+                pair[1].card.top()
+            );
+            assert!(
+                pair[0].card.right() + 11.0 <= pair[1].card.left(),
+                "adjacent tiles should be separated by spacing: {:?} vs {:?}",
+                pair[0].card,
+                pair[1].card
+            );
+        }
     }
 }

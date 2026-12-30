@@ -126,8 +126,8 @@ pub enum ConfirmAction {
     ClearKnownHosts,
     /// Permanently delete one or more local files/directories in the SCP browser.
     DeleteLocalPaths(Vec<std::path::PathBuf>),
-    /// Permanently delete one or more remote entries on the connected SCP/SFTP host.
-    DeleteRemoteEntries(Vec<frostssh_core::RemoteFileEntry>),
+    /// Permanently delete one or more remote entries on the specified connected SCP/SFTP host.
+    DeleteRemoteEntries(Uuid, Vec<frostssh_core::RemoteFileEntry>),
 }
 
 /// Deferred filesystem action submitted through [`ActiveModal::TextInput`].
@@ -137,12 +137,12 @@ pub enum TextInputAction {
     NewLocalFolder,
     /// Rename the specified local file or directory within its parent folder.
     RenameLocal(std::path::PathBuf),
-    /// Create a new subdirectory inside the current remote SCP/SFTP directory.
-    NewRemoteFolder,
-    /// Rename the specified remote file or directory in place.
-    RenameRemote(frostssh_core::RemoteFileEntry),
-    /// Change POSIX permissions (e.g. `0644`, `0755`) on the specified remote entry.
-    ChmodRemote(frostssh_core::RemoteFileEntry),
+    /// Create a new subdirectory inside the current remote SCP/SFTP directory for the specified host.
+    NewRemoteFolder(Uuid),
+    /// Rename the specified remote file or directory in place on the specified host.
+    RenameRemote(Uuid, frostssh_core::RemoteFileEntry),
+    /// Change POSIX permissions (e.g. `0644`, `0755`) on the specified remote entry and host.
+    ChmodRemote(Uuid, frostssh_core::RemoteFileEntry),
 }
 
 /// Mutable form state for creating or editing a [`HostProfile`].

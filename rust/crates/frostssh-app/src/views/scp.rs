@@ -18,6 +18,8 @@ use frostssh_core::{
     resolve_default_local_directory,
 };
 
+use uuid::Uuid;
+
 use crate::app::{
     FrostSshApp, LocalFileItem, copy_to_clipboard, open_local_file, reveal_in_explorer,
 };
@@ -51,10 +53,15 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
         }
     }
 
-    // Auto-select the first saved host on initial visit and mirror its preferred protocol.
-    if app.scp.selected_host_id.is_none() && !hosts.is_empty() {
-        app.scp.selected_host_id = Some(hosts[0].id);
-        app.scp.protocol = hosts[0].preferred_transfer_protocol;
+    // Auto-select an already-connected SCP session or the first saved host on initial visit.
+    if app.scp.selected_host_id.is_none() {
+        if let Some(sess) = app.scp.sessions.values().find(|s| s.connected) {
+            app.scp.selected_host_id = Some(sess.host_id);
+            app.scp.protocol = sess.protocol;
+        } else if !hosts.is_empty() {
+            app.scp.selected_host_id = Some(hosts[0].id);
+            app.scp.protocol = hosts[0].preferred_transfer_protocol;
+        }
     }
 
     page_frame(ui, |ui| {
@@ -68,6 +75,10 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
         ui.add_space(12.0);
 
         // --- Connection Toolbar Card (matches ScpPage.xaml) ---
+        let mut switched_host: Option<frostssh_core::HostProfile> = None;
+        let mut connect_clicked = false;
+        let mut disconnect_clicked = false;
+
         fluent_card(ui, 12, |ui| {
             ui.set_min_width(ui.available_width());
             let avail = ui.available_width();
@@ -84,6 +95,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                         .selected_host_id
                         .and_then(|id| hosts.iter().find(|h| h.id == id))
                         .map(|h| format!("{} ({})", h.name, h.endpoint_display()))
+                        .or_else(|| app.scp.active_session().map(|s| s.host_name.clone()))
                         .unwrap_or_else(|| "Select a saved host...".to_string());
 
                     egui::ComboBox::from_id_salt("scp_host_combo")
@@ -91,21 +103,25 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                         .width(host_w)
                         .show_ui(ui, |ui| {
                             for h in &hosts {
-                                if ui
-                                    .selectable_value(
-                                        &mut app.scp.selected_host_id,
-                                        Some(h.id),
-                                        format!("{} ({})", h.name, h.endpoint_display()),
-                                    )
-                                    .clicked()
+                                let label = if app.scp.is_host_connected(h.id) {
+                                    format!("{} ({}) • Connected", h.name, h.endpoint_display())
+                                } else if app.is_host_connected_in_terminal(h.id) {
+                                    format!("{} ({}) • Terminal", h.name, h.endpoint_display())
+                                } else {
+                                    format!("{} ({})", h.name, h.endpoint_display())
+                                };
+                                let mut current = app.scp.selected_host_id;
+                                if ui.selectable_value(&mut current, Some(h.id), label).clicked()
+                                    && app.scp.selected_host_id != Some(h.id)
                                 {
-                                    app.scp.protocol = h.preferred_transfer_protocol;
+                                    switched_host = Some(h.clone());
                                 }
                             }
                         });
                 });
 
                 labeled_field(ui, "Transfer Engine", |ui| {
+                    let prev_proto = app.scp.protocol;
                     egui::ComboBox::from_id_salt("scp_proto_combo")
                         .selected_text(app.scp.protocol.label())
                         .width(engine_w)
@@ -117,35 +133,30 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                 "SFTP",
                             );
                         });
+                    let new_proto = app.scp.protocol;
+                    if new_proto != prev_proto
+                        && let Some(sess) = app.scp.active_session_mut()
+                    {
+                        sess.protocol = new_proto;
+                    }
                 });
 
                 labeled_field(ui, " ", |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        if app.scp.connected {
-                            if standard_button_enabled(ui, !app.scp.busy, None, "Disconnect")
-                                .clicked()
-                            {
-                                app.scp_disconnect();
+                        let is_connected = app.scp.is_active_connected();
+                        let is_busy = app.scp.is_active_busy();
+                        if is_connected {
+                            if standard_button_enabled(ui, !is_busy, None, "Disconnect").clicked() {
+                                disconnect_clicked = true;
                             }
-                        } else if accent_button_enabled(ui, !app.scp.busy, None, "Connect")
-                            .clicked()
-                        {
-                            if let Some(host_id) = app.scp.selected_host_id
-                                && let Some(host) = app.vault.get_host(host_id)
-                            {
-                                app.request_open_scp(host);
-                            } else {
-                                app.show_message(
-                                    "SCP Transfer",
-                                    "Please select a saved SSH host first (or add one on the Hosts page).",
-                                );
-                            }
+                        } else if accent_button_enabled(ui, !is_busy, None, "Connect").clicked() {
+                            connect_clicked = true;
                         }
 
-                        let (dot_color, status_label) = if app.scp.busy && !app.scp.connected {
+                        let (dot_color, status_label) = if is_busy && !is_connected {
                             (STATUS_ORANGE, "Connecting...")
-                        } else if app.scp.connected {
+                        } else if is_connected {
                             (STATUS_GREEN, "Connected")
                         } else {
                             (STATUS_GRAY, "Disconnected")
@@ -156,6 +167,23 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                 });
             });
         });
+
+        if let Some(host) = switched_host {
+            app.select_scp_host(host);
+        } else if disconnect_clicked {
+            app.scp_disconnect();
+        } else if connect_clicked {
+            if let Some(host_id) = app.scp.selected_host_id
+                && let Some(host) = app.vault.get_host(host_id)
+            {
+                app.connect_selected_scp_host(host);
+            } else {
+                app.show_message(
+                    "SCP Transfer",
+                    "Please select a saved SSH host first (or add one on the Hosts page).",
+                );
+            }
+        }
 
         ui.add_space(10.0);
 
@@ -169,7 +197,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
-        if !dropped_files.is_empty() && app.scp.connected && !app.scp.busy {
+        if !dropped_files.is_empty() && app.scp.is_active_connected() && !app.scp.is_active_busy() {
             let items: Vec<LocalFileItem> = dropped_files
                 .into_iter()
                 .filter_map(|p| {
@@ -212,7 +240,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
         let mut local_nav_to: Option<PathBuf> = None;
         let mut remote_nav_to: Option<String> = None;
         let mut upload_now: Option<Vec<LocalFileItem>> = None;
-        let mut download_now: Option<Vec<RemoteFileEntry>> = None;
+        let mut download_now: Option<(Uuid, Vec<RemoteFileEntry>)> = None;
         let mut open_modal: Option<ActiveModal> = None;
         let mut local_refresh = false;
         let mut remote_refresh = false;
@@ -515,8 +543,8 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                         // Start an in-app drag of all selected local items (auto-selecting
                                         // the dragged row if it was not already part of the selection).
                                         if resp.drag_started()
-                                            && app.scp.connected
-                                            && !app.scp.busy
+                                            && app.scp.is_active_connected()
+                                            && !app.scp.is_active_busy()
                                         {
                                             if !app.scp.selected_local.contains(&item.full_path) {
                                                 app.scp.selected_local.clear();
@@ -567,7 +595,8 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
 
                                             if ui
                                                 .add_enabled(
-                                                    app.scp.connected && !app.scp.busy,
+                                                    app.scp.is_active_connected()
+                                                        && !app.scp.is_active_busy(),
                                                     egui::Button::new(format!(
                                                         "Upload to Remote ({})",
                                                         app.scp.protocol.label()
@@ -651,7 +680,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                     // Vertically center the two stacked transfer buttons within `pane_h`.
                     ui.add_space((pane_h * 0.5 - 38.0).max(20.0));
 
-                    let can_transfer = app.scp.connected && !app.scp.busy;
+                    let can_transfer = app.scp.is_active_connected() && !app.scp.is_active_busy();
                     if accent_button_enabled(ui, can_transfer, Some(icons::FORWARD), "Upload")
                         .on_hover_text("Upload selected local file(s) to remote directory")
                         .clicked()
@@ -679,20 +708,25 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                         .on_hover_text("Download selected remote file(s) to local directory")
                         .clicked()
                     {
-                        let selected: Vec<RemoteFileEntry> = app
-                            .scp
-                            .remote_entries
-                            .iter()
-                            .filter(|e| app.scp.selected_remote.contains(&e.full_path))
-                            .cloned()
-                            .collect();
-                        if selected.is_empty() {
-                            app.show_message(
-                                "Download",
-                                "Select one or more remote files or folders to download.",
-                            );
-                        } else {
-                            download_now = Some(selected);
+                        let selected_with_host = app.scp.active_session().map(|sess| {
+                            let items: Vec<RemoteFileEntry> = sess
+                                .remote_entries
+                                .iter()
+                                .filter(|e| sess.selected_remote.contains(&e.full_path))
+                                .cloned()
+                                .collect();
+                            (sess.host_id, items)
+                        });
+                        match selected_with_host {
+                            Some((host_id, items)) if !items.is_empty() => {
+                                download_now = Some((host_id, items));
+                            }
+                            _ => {
+                                app.show_message(
+                                    "Download",
+                                    "Select one or more remote files or folders to download.",
+                                );
+                            }
                         }
                     }
                 },
@@ -718,6 +752,29 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                             ui.set_min_height((pane_h - 22.0).max(160.0));
                             ui.set_max_height((pane_h - 22.0).max(160.0));
 
+                            // Snapshot active remote session metadata for the selected host.
+                            let active_host_id = app.scp.selected_host_id;
+                            let active_connected = app.scp.is_active_connected();
+                            let active_busy = app.scp.is_active_busy();
+                            let active_host_name = app
+                                .scp
+                                .active_session()
+                                .map(|s| s.host_name.clone())
+                                .unwrap_or_default();
+                            let active_sftp = app
+                                .scp
+                                .active_session()
+                                .is_some_and(|s| s.sftp_available);
+                            let active_remote_dir = app
+                                .scp
+                                .active_session()
+                                .map(|s| s.remote_dir.clone())
+                                .unwrap_or_else(|| "/".to_string());
+                            let active_sel_count = app
+                                .scp
+                                .active_session()
+                                .map_or(0, |s| s.selected_remote.len());
+
                             // Title + Browse mode badge
                             ui.allocate_ui_with_layout(
                                 Vec2::new(inner_w, 26.0),
@@ -725,8 +782,8 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     ui.label(icon_text(icons::SERVER, 14.5, t.accent_text));
-                                    let header = if app.scp.connected {
-                                        format!("Remote — {}", app.scp.connected_host_name)
+                                    let header = if active_connected {
+                                        format!("Remote — {active_host_name}")
                                     } else {
                                         "Remote Server".to_string()
                                     };
@@ -739,11 +796,11 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                         )
                                         .truncate(),
                                     );
-                                    if app.scp.connected {
+                                    if active_connected {
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
-                                                let badge = if app.scp.sftp_available {
+                                                let badge = if active_sftp {
                                                     "Browse: SFTP"
                                                 } else {
                                                     "Browse: SSH ls"
@@ -764,7 +821,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                             ui.add_space(4.0);
 
                             // Path bar + Fluent icon toolbar (Up, New Folder, Rename, Delete, Refresh)
-                            let remote_enabled = app.scp.connected && !app.scp.busy;
+                            let remote_enabled = active_connected && !active_busy;
                             ui.allocate_ui_with_layout(
                                 Vec2::new(inner_w, 28.0),
                                 Layout::left_to_right(Align::Center),
@@ -772,9 +829,15 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                     ui.spacing_mut().item_spacing.x = 4.0;
                                     let btns_w = 5.0 * 28.0 + 20.0;
                                     let path_w = (inner_w - btns_w).max(80.0);
+                                    let mut dummy_path = String::new();
+                                    let path_buf = app
+                                        .scp
+                                        .active_session_mut()
+                                        .map(|s| &mut s.remote_path_input)
+                                        .unwrap_or(&mut dummy_path);
                                     let rpath_resp = ui.add_enabled(
                                         remote_enabled,
-                                        egui::TextEdit::singleline(&mut app.scp.remote_path_input)
+                                        egui::TextEdit::singleline(path_buf)
                                             .hint_text("/home/user")
                                             .desired_width(path_w)
                                             .vertical_align(Align::Center),
@@ -782,8 +845,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                     if rpath_resp.lost_focus()
                                         && ui.input(|i| i.key_pressed(egui::Key::Enter))
                                     {
-                                        remote_nav_to =
-                                            Some(app.scp.remote_path_input.trim().to_string());
+                                        remote_nav_to = Some(path_buf.trim().to_string());
                                     }
 
                                     if icon_button_sized(
@@ -797,7 +859,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                     .clicked()
                                     {
                                         remote_nav_to =
-                                            Some(get_parent_remote_path(&app.scp.remote_dir));
+                                            Some(get_parent_remote_path(&active_remote_dir));
                                     }
                                     if icon_button_sized(
                                         ui,
@@ -808,52 +870,53 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                         "New remote folder",
                                     )
                                     .clicked()
+                                        && let Some(host_id) = active_host_id
                                     {
                                         open_modal = Some(ActiveModal::TextInput {
                                             title: "New Remote Folder".to_string(),
                                             label: "Folder name:".to_string(),
                                             value: String::new(),
-                                            action: TextInputAction::NewRemoteFolder,
+                                            action: TextInputAction::NewRemoteFolder(host_id),
                                         });
                                     }
                                     if icon_button_sized(
                                         ui,
-                                        remote_enabled && app.scp.selected_remote.len() == 1,
+                                        remote_enabled && active_sel_count == 1,
                                         icons::RENAME,
                                         28.0,
                                         12.5,
                                         "Rename selected",
                                     )
                                     .clicked()
-                                        && let Some(entry) = app
-                                            .scp
+                                        && let Some(sess) = app.scp.active_session()
+                                        && let Some(entry) = sess
                                             .remote_entries
                                             .iter()
-                                            .find(|e| app.scp.selected_remote.contains(&e.full_path))
+                                            .find(|e| sess.selected_remote.contains(&e.full_path))
                                             .cloned()
                                     {
+                                        let host_id = sess.host_id;
                                         open_modal = Some(ActiveModal::TextInput {
                                             title: "Rename Remote Item".to_string(),
                                             label: "New name:".to_string(),
                                             value: entry.name.clone(),
-                                            action: TextInputAction::RenameRemote(entry),
+                                            action: TextInputAction::RenameRemote(host_id, entry),
                                         });
                                     }
                                     if icon_button_enabled(
                                         ui,
-                                        remote_enabled && !app.scp.selected_remote.is_empty(),
+                                        remote_enabled && active_sel_count > 0,
                                         icons::DELETE,
                                         "Delete selected",
                                     )
                                     .clicked()
+                                        && let Some(sess) = app.scp.active_session()
                                     {
-                                        let sel: Vec<RemoteFileEntry> = app
-                                            .scp
+                                        let host_id = sess.host_id;
+                                        let sel: Vec<RemoteFileEntry> = sess
                                             .remote_entries
                                             .iter()
-                                            .filter(|e| {
-                                                app.scp.selected_remote.contains(&e.full_path)
-                                            })
+                                            .filter(|e| sess.selected_remote.contains(&e.full_path))
                                             .cloned()
                                             .collect();
                                         if !sel.is_empty() {
@@ -864,7 +927,9 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                                     sel.len()
                                                 ),
                                                 confirm_label: "Delete".to_string(),
-                                                action: ConfirmAction::DeleteRemoteEntries(sel),
+                                                action: ConfirmAction::DeleteRemoteEntries(
+                                                    host_id, sel,
+                                                ),
                                             });
                                         }
                                     }
@@ -886,12 +951,14 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                             ui.add_space(4.0);
                             ui.separator();
 
-                            if !app.scp.connected {
+                            if !active_connected {
                                 ui.centered_and_justified(|ui| {
-                                    ui.label(
-                                        RichText::new("Select a saved host and click Connect.\nYou can drag files between panes or drop from Windows Explorer.")
-                                            .color(t.text_secondary),
-                                    );
+                                    let msg = if active_busy {
+                                        "Connecting to remote host..."
+                                    } else {
+                                        "Select a saved host and click Connect.\nYou can drag files between panes or drop from Windows Explorer."
+                                    };
+                                    ui.label(RichText::new(msg).color(t.text_secondary));
                                 });
                             } else {
                                 // Match the local pane's fixed-width column budget, adding an 80 px
@@ -954,16 +1021,25 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                 ui.add_space(4.0);
                                 let scroll_h = ui.available_height().max(80.0);
                                 egui::ScrollArea::vertical()
-                                    .id_salt("remote_files_scroll")
+                                    .id_salt(("remote_files_scroll", active_host_id))
                                     .max_width(inner_w)
                                     .max_height(scroll_h)
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         ui.set_width(row_w);
-                                        let entries = app.scp.remote_entries.clone();
+                                        let entries = app
+                                            .scp
+                                            .active_session()
+                                            .map(|s| s.remote_entries.clone())
+                                            .unwrap_or_default();
+                                        let host_id = active_host_id.unwrap_or_else(Uuid::nil);
                                         for entry in &entries {
-                                            let is_sel =
-                                                app.scp.selected_remote.contains(&entry.full_path);
+                                            let is_sel = app
+                                                .scp
+                                                .active_session()
+                                                .is_some_and(|s| {
+                                                    s.selected_remote.contains(&entry.full_path)
+                                                });
                                             let size_str = if entry.is_directory {
                                                 "Folder".to_string()
                                             } else {
@@ -1062,21 +1138,20 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
 
                                             if resp.clicked() {
                                                 let ctrl = ui.input(|i| i.modifiers.ctrl);
-                                                if ctrl {
-                                                    if is_sel {
-                                                        app.scp
-                                                            .selected_remote
-                                                            .remove(&entry.full_path);
+                                                if let Some(sess) = app.scp.active_session_mut() {
+                                                    if ctrl {
+                                                        if is_sel {
+                                                            sess.selected_remote
+                                                                .remove(&entry.full_path);
+                                                        } else {
+                                                            sess.selected_remote
+                                                                .insert(entry.full_path.clone());
+                                                        }
                                                     } else {
-                                                        app.scp
-                                                            .selected_remote
+                                                        sess.selected_remote.clear();
+                                                        sess.selected_remote
                                                             .insert(entry.full_path.clone());
                                                     }
-                                                } else {
-                                                    app.scp.selected_remote.clear();
-                                                    app.scp
-                                                        .selected_remote
-                                                        .insert(entry.full_path.clone());
                                                 }
                                             }
 
@@ -1084,47 +1159,58 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                                 remote_nav_to = Some(entry.full_path.clone());
                                             }
 
-                                            if resp.drag_started() && !app.scp.busy {
-                                                if !app.scp
-                                                    .selected_remote
-                                                    .contains(&entry.full_path)
+                                            if resp.drag_started() && !active_busy {
+                                                let dragged = if let Some(sess) =
+                                                    app.scp.active_session_mut()
                                                 {
-                                                    app.scp.selected_remote.clear();
-                                                    app.scp
+                                                    if !sess
                                                         .selected_remote
-                                                        .insert(entry.full_path.clone());
+                                                        .contains(&entry.full_path)
+                                                    {
+                                                        sess.selected_remote.clear();
+                                                        sess.selected_remote
+                                                            .insert(entry.full_path.clone());
+                                                    }
+                                                    entries
+                                                        .iter()
+                                                        .filter(|e| {
+                                                            sess.selected_remote
+                                                                .contains(&e.full_path)
+                                                        })
+                                                        .cloned()
+                                                        .collect::<Vec<_>>()
+                                                } else {
+                                                    Vec::new()
+                                                };
+                                                if !dragged.is_empty() {
+                                                    app.scp.drag_remote = Some((host_id, dragged));
                                                 }
-                                                let dragged: Vec<RemoteFileEntry> = entries
-                                                    .iter()
-                                                    .filter(|e| {
-                                                        app.scp
-                                                            .selected_remote
-                                                            .contains(&e.full_path)
-                                                    })
-                                                    .cloned()
-                                                    .collect();
-                                                app.scp.drag_remote = Some(dragged);
                                             }
 
                                             resp.context_menu(|ui| {
-                                                if !app.scp
-                                                    .selected_remote
-                                                    .contains(&entry.full_path)
-                                                {
-                                                    app.scp.selected_remote.clear();
-                                                    app.scp
-                                                        .selected_remote
-                                                        .insert(entry.full_path.clone());
-                                                }
-                                                let sel_entries: Vec<RemoteFileEntry> = entries
-                                                    .iter()
-                                                    .filter(|e| {
-                                                        app.scp
+                                                let sel_entries: Vec<RemoteFileEntry> =
+                                                    if let Some(sess) =
+                                                        app.scp.active_session_mut()
+                                                    {
+                                                        if !sess
                                                             .selected_remote
-                                                            .contains(&e.full_path)
-                                                    })
-                                                    .cloned()
-                                                    .collect();
+                                                            .contains(&entry.full_path)
+                                                        {
+                                                            sess.selected_remote.clear();
+                                                            sess.selected_remote
+                                                                .insert(entry.full_path.clone());
+                                                        }
+                                                        entries
+                                                            .iter()
+                                                            .filter(|e| {
+                                                                sess.selected_remote
+                                                                    .contains(&e.full_path)
+                                                            })
+                                                            .cloned()
+                                                            .collect()
+                                                    } else {
+                                                        Vec::new()
+                                                    };
 
                                                 if entry.is_directory
                                                     && ui.button("Open Folder").clicked()
@@ -1134,7 +1220,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                                 }
                                                 if ui
                                                     .add_enabled(
-                                                        !app.scp.busy,
+                                                        !active_busy,
                                                         egui::Button::new(format!(
                                                             "Download to Local ({})",
                                                             app.scp.protocol.label()
@@ -1142,7 +1228,8 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                                     )
                                                     .clicked()
                                                 {
-                                                    download_now = Some(sel_entries.clone());
+                                                    download_now =
+                                                        Some((host_id, sel_entries.clone()));
                                                     ui.close_menu();
                                                 }
                                                 ui.separator();
@@ -1151,7 +1238,9 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                                         title: "New Remote Folder".to_string(),
                                                         label: "Folder name:".to_string(),
                                                         value: String::new(),
-                                                        action: TextInputAction::NewRemoteFolder,
+                                                        action: TextInputAction::NewRemoteFolder(
+                                                            host_id,
+                                                        ),
                                                     });
                                                     ui.close_menu();
                                                 }
@@ -1161,6 +1250,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                                         label: "New name:".to_string(),
                                                         value: entry.name.clone(),
                                                         action: TextInputAction::RenameRemote(
+                                                            host_id,
                                                             entry.clone(),
                                                         ),
                                                     });
@@ -1180,6 +1270,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                                             "644".to_string()
                                                         },
                                                         action: TextInputAction::ChmodRemote(
+                                                            host_id,
                                                             entry.clone(),
                                                         ),
                                                     });
@@ -1195,6 +1286,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                                         confirm_label: "Delete".to_string(),
                                                         action:
                                                             ConfirmAction::DeleteRemoteEntries(
+                                                                host_id,
                                                                 sel_entries,
                                                             ),
                                                     });
@@ -1252,7 +1344,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
             }
         }
 
-        if let Some(ref dragged) = app.scp.drag_remote {
+        if let Some((_, ref dragged)) = app.scp.drag_remote {
             if let Some(pos) = pointer_pos {
                 let text = format!(
                     "Download {} item(s) via {}",
@@ -1273,11 +1365,11 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                     );
             }
             if pointer_released {
-                let items = app.scp.drag_remote.take();
-                if let (Some(items), Some(pos)) = (items, pointer_pos)
+                let payload = app.scp.drag_remote.take();
+                if let (Some((src_host_id, items)), Some(pos)) = (payload, pointer_pos)
                     && local_pane_rect.contains(pos)
                 {
-                    download_now = Some(items);
+                    download_now = Some((src_host_id, items));
                 }
             }
         }
@@ -1287,19 +1379,19 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
         let mut cancel_transfer_clicked = false;
         fluent_card(ui, 10, |ui| {
             ui.set_min_width(ui.available_width());
+            let status_text = app.scp.active_status_text().to_string();
+            let detail_text = app.scp.active_detail_text().to_string();
+            let progress_fraction = app.scp.active_progress_fraction();
+            let cancel_state = app
+                .scp
+                .active_session()
+                .and_then(|s| s.transfer_cancel.as_ref())
+                .map(frostssh_core::TransferCancelToken::is_cancelled);
+
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(&app.scp.status_text)
-                        .size(12.0)
-                        .color(t.text_primary),
-                );
+                ui.label(RichText::new(status_text).size(12.0).color(t.text_primary));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if app.scp.transfer_cancel.is_some() {
-                        let already_cancelling = app
-                            .scp
-                            .transfer_cancel
-                            .as_ref()
-                            .is_some_and(frostssh_core::TransferCancelToken::is_cancelled);
+                    if let Some(already_cancelling) = cancel_state {
                         if standard_button_enabled(
                             ui,
                             !already_cancelling,
@@ -1317,7 +1409,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                         ui.add_space(8.0);
                     }
                     ui.label(
-                        RichText::new(&app.scp.detail_text)
+                        RichText::new(detail_text)
                             .size(12.0)
                             .color(t.text_secondary),
                     );
@@ -1325,7 +1417,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
             });
             ui.add_space(4.0);
             ui.add(
-                egui::ProgressBar::new(app.scp.progress_fraction)
+                egui::ProgressBar::new(progress_fraction)
                     .fill(t.accent)
                     .desired_height(5.0),
             );
@@ -1345,16 +1437,17 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
 
         if let Some(rpath) = remote_nav_to {
             app.scp_list_remote(rpath);
-        } else if remote_refresh {
-            let rdir = app.scp.remote_dir.clone();
+        } else if remote_refresh
+            && let Some(rdir) = app.scp.active_session().map(|s| s.remote_dir.clone())
+        {
             app.scp_list_remote(rdir);
         }
 
         if let Some(items) = upload_now {
             app.scp_upload_items(items);
         }
-        if let Some(items) = download_now {
-            app.scp_download_items(items);
+        if let Some((host_id, items)) = download_now {
+            app.scp_download_items_from_host(host_id, items);
         }
         if let Some(m) = open_modal {
             app.modal = Some(m);
