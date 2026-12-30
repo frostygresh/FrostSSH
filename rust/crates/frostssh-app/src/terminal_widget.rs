@@ -772,11 +772,31 @@ impl TerminalEmulatorWidget {
             out.resized = Some((new_cols, new_rows));
         }
 
-        // Focus handling: click focuses terminal so keyboard input flows smoothly.
-        if response.clicked() || response.drag_started() {
-            response.request_focus();
+        // Focus handling: while the terminal page is active and no modal dialog is open,
+        // keep keyboard focus locked to the terminal canvas so Arrow keys, Tab, and Escape
+        // are delivered to the remote shell instead of cycling egui widget focus across the
+        // toolbar and sidebar.
+        let focus_filter = egui::EventFilter {
+            tab: true,
+            horizontal_arrows: true,
+            vertical_arrows: true,
+            escape: true,
+        };
+        if allow_input {
+            if !response.has_focus() {
+                response.request_focus();
+            }
+            ui.memory_mut(|m| m.set_focus_lock_filter(response.id, focus_filter));
+            // `egui::Memory::set_focus_lock_filter` only latches once `had_focus_last_frame`
+            // is true; schedule one immediate follow-up frame right after gaining focus so
+            // the filter is armed before the user presses their first arrow/Tab/Escape key.
+            if !ui.memory(|m| m.had_focus_last_frame(response.id)) {
+                ui.ctx().request_repaint();
+            }
+        } else if response.has_focus() {
+            response.surrender_focus();
         }
-        let has_focus = response.has_focus() || allow_input && !ui.ctx().wants_keyboard_input();
+        let has_focus = allow_input && response.has_focus();
 
         let max_col = i32::from(self.cols.saturating_sub(1));
         let max_row = i32::from(self.rows.saturating_sub(1));
@@ -1081,11 +1101,32 @@ impl TerminalEmulatorWidget {
 
         // Keyboard input capture when focused and no modal/text input holds focus
         if allow_input && has_focus {
+            let insert_down = ui.input(|i| i.key_down(Key::Insert));
             for ev in events {
                 match ev {
                     Event::Copy => {
-                        if let Some(text) = self.selected_text() {
+                        // `egui-winit` intercepts both `Ctrl+C` and `Ctrl+Shift+C` (plus
+                        // `Ctrl+Insert` / `Key::Copy`) as `Event::Copy` and suppresses `Event::Key`.
+                        // Follow Linux terminal semantics: plain `Ctrl+C` always sends `0x03`
+                        // (SIGINT), while `Ctrl+Shift+C` (or `Ctrl+Insert`) copies selected text.
+                        let is_plain_ctrl_c = current_mods.ctrl
+                            && !current_mods.shift
+                            && !current_mods.alt
+                            && !insert_down;
+                        if is_plain_ctrl_c {
+                            self.snap_to_bottom();
+                            out.input_bytes.push(0x03);
+                        } else if let Some(text) = self.selected_text() {
                             out.copy_text = Some(text);
+                            self.clear_selection();
+                        }
+                    }
+                    Event::Cut => {
+                        // `egui-winit` intercepts `Ctrl+X` as `Event::Cut` and suppresses
+                        // `Event::Key`; forward plain `Ctrl+X` as `0x18` (e.g., exiting `nano`).
+                        if current_mods.ctrl && !current_mods.shift && !current_mods.alt {
+                            self.snap_to_bottom();
+                            out.input_bytes.push(0x18);
                         }
                     }
                     Event::Paste(text) => {
@@ -1109,6 +1150,7 @@ impl TerminalEmulatorWidget {
                         if modifiers.ctrl && modifiers.shift && key == Key::C {
                             if let Some(text) = self.selected_text() {
                                 out.copy_text = Some(text);
+                                self.clear_selection();
                             }
                             continue;
                         }
@@ -1953,5 +1995,167 @@ mod tests {
 
         w.select_line_at(1);
         assert_eq!(w.selected_text().as_deref(), Some("┌─│┐ plain"));
+    }
+
+    #[test]
+    fn arrow_tab_and_escape_keys_stay_in_terminal_without_cycling_ui_focus() {
+        let ctx = egui::Context::default();
+        let palette = TerminalPalette::by_name("Frost Dark");
+        let mut widget = TerminalEmulatorWidget::new(80, 24, 500);
+
+        let run_frame = |widget: &mut TerminalEmulatorWidget,
+                         events: Vec<Event>,
+                         allow_input: bool|
+         -> (TerminalWidgetOutput, Option<egui::Id>, egui::Id, egui::Id) {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            raw.focused = true;
+
+            let mut out = TerminalWidgetOutput::default();
+            let mut btn_left_id = egui::Id::NULL;
+            let mut btn_right_id = egui::Id::NULL;
+
+            let _ = ctx.run(raw, |ctx| {
+                egui::SidePanel::left("test_sidebar").show(ctx, |ui| {
+                    btn_left_id = ui.button("Hosts").id;
+                    let _ = ui.button("SCP");
+                });
+                egui::TopBottomPanel::top("test_toolbar").show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let _ = ui.button("Paste");
+                        btn_right_id = ui.button("Disconnect").id;
+                    });
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    out = widget.show(
+                        ui,
+                        &palette,
+                        14.0,
+                        TerminalCursorStyle::Block,
+                        false,
+                        allow_input,
+                    );
+                });
+            });
+
+            let focused = ctx.memory(|m| m.focused());
+            (out, focused, btn_left_id, btn_right_id)
+        };
+
+        // Frame 1: terminal requests focus; Frame 2: focus lock filter latches.
+        let (_, focused1, btn_left, btn_right) = run_frame(&mut widget, Vec::new(), true);
+        let term_id = focused1.expect("terminal should acquire focus");
+        assert_ne!(term_id, btn_left);
+        assert_ne!(term_id, btn_right);
+
+        let (_, focused2, _, _) = run_frame(&mut widget, Vec::new(), true);
+        assert_eq!(focused2, Some(term_id));
+
+        // Send Left, Right, Up, Down, Tab, and Escape — none may move focus to toolbar/sidebar.
+        let key_cases: &[(Key, &[u8])] = &[
+            (Key::ArrowLeft, b"\x1b[D"),
+            (Key::ArrowRight, b"\x1b[C"),
+            (Key::ArrowUp, b"\x1b[A"),
+            (Key::ArrowDown, b"\x1b[B"),
+            (Key::Tab, b"\t"),
+            (Key::Escape, b"\x1b"),
+        ];
+
+        for &(key, expected) in key_cases {
+            let ev = Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            let (out, focused, _, _) = run_frame(&mut widget, vec![ev], true);
+            assert_eq!(
+                out.input_bytes, expected,
+                "key {key:?} should emit expected escape sequence"
+            );
+            assert_eq!(
+                focused,
+                Some(term_id),
+                "key {key:?} must not move egui focus away from terminal"
+            );
+        }
+
+        // When a blocking modal opens (`allow_input = false`), terminal releases focus and ignores keys.
+        let ev = Event::Key {
+            key: Key::ArrowLeft,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let (out, focused, _, _) = run_frame(&mut widget, vec![ev], false);
+        assert!(out.input_bytes.is_empty());
+        assert_ne!(focused, Some(term_id));
+    }
+
+    #[test]
+    fn ctrl_c_sends_sigint_ctrl_shift_c_copies_and_ctrl_x_sends_can() {
+        let ctx = egui::Context::default();
+        let palette = TerminalPalette::by_name("Frost Dark");
+        let mut widget = TerminalEmulatorWidget::new(80, 24, 500);
+        widget.process_bytes(b"ping 8.8.8.8\r\n");
+
+        let run_frame = |widget: &mut TerminalEmulatorWidget,
+                         modifiers: Modifiers,
+                         events: Vec<Event>|
+         -> TerminalWidgetOutput {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+                modifiers,
+                events,
+                ..Default::default()
+            };
+            raw.focused = true;
+            let mut out = TerminalWidgetOutput::default();
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    out = widget.show(
+                        ui,
+                        &palette,
+                        14.0,
+                        TerminalCursorStyle::Block,
+                        false,
+                        true,
+                    );
+                });
+            });
+            out
+        };
+
+        // Prime focus and focus-lock filter.
+        let _ = run_frame(&mut widget, Modifiers::NONE, Vec::new());
+        let _ = run_frame(&mut widget, Modifiers::NONE, Vec::new());
+
+        // Plain Ctrl+C (emitted by egui-winit as Event::Copy with CTRL, no SHIFT)
+        // must send 0x03 even when text is selected.
+        widget.selection_start = Some((0, 0));
+        widget.selection_end = Some((0, 11));
+        let out = run_frame(&mut widget, Modifiers::CTRL, vec![Event::Copy]);
+        assert_eq!(out.input_bytes, vec![0x03]);
+        assert_eq!(out.copy_text, None);
+
+        // Ctrl+Shift+C (emitted by egui-winit as Event::Copy with CTRL | SHIFT)
+        // copies selected text, clears selection, and sends no bytes.
+        let out = run_frame(
+            &mut widget,
+            Modifiers::CTRL | Modifiers::SHIFT,
+            vec![Event::Copy],
+        );
+        assert!(out.input_bytes.is_empty());
+        assert_eq!(out.copy_text.as_deref(), Some("ping 8.8.8.8"));
+        assert_eq!(widget.selected_text(), None);
+
+        // Plain Ctrl+X (emitted by egui-winit as Event::Cut with CTRL) sends 0x18 (^X).
+        let out = run_frame(&mut widget, Modifiers::CTRL, vec![Event::Cut]);
+        assert_eq!(out.input_bytes, vec![0x18]);
     }
 }
