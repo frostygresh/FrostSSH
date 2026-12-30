@@ -6,8 +6,9 @@
 //!    font size, cursor style, scrollback depth, and cursor blinking.
 //! 2. **Connections & App Preferences** — default SCP/SFTP transfer engine,
 //!    keep-alive interval, application theme (applied live via `apply_app_theme`),
-//!    default local SCP directory with native folder picker, and TOFU host key
-//!    verification toggle.
+//!    default local SCP directory with native folder picker, SCP/SFTP rekey
+//!    threshold & hardware AES cipher preference, and TOFU host key verification
+//!    toggle.
 //! 3. **Known SSH Hosts** — pinned SHA-256 server fingerprints with per-host
 //!    deletion and confirmation-gated `Clear All`.
 //!
@@ -15,7 +16,7 @@
 //! settings struct back to the encrypted vault at the end of the frame.
 
 use egui::{Align, Layout, RichText};
-use frostssh_core::{TerminalCursorStyle, TerminalTypeCatalog, TransferProtocol};
+use frostssh_core::{AppSettings, TerminalCursorStyle, TerminalTypeCatalog, TransferProtocol};
 
 use crate::app::FrostSshApp;
 use crate::modals::{ActiveModal, ConfirmAction};
@@ -333,6 +334,58 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 }
                             });
                         },
+                    );
+
+                    ui.add_space(12.0);
+
+                    let half_w = ((inner_w - 14.0) * 0.5).floor();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        labeled_field(ui, "SCP / SFTP Rekey Threshold", |ui| {
+                            let format_rekey = |gb: u32| match gb {
+                                1 => "1 GiB (RFC Default)".to_string(),
+                                4 => "4 GiB (Recommended)".to_string(),
+                                n => format!("{n} GiB"),
+                            };
+                            let current_label = format_rekey(settings.transfer_rekey_limit_gb);
+                            egui::ComboBox::from_id_salt("set_rekey_limit_combo")
+                                .selected_text(current_label)
+                                .width(half_w)
+                                .show_ui(ui, |ui| {
+                                    for &gb in AppSettings::TRANSFER_REKEY_LIMIT_OPTIONS_GB {
+                                        if ui
+                                            .selectable_value(
+                                                &mut settings.transfer_rekey_limit_gb,
+                                                gb,
+                                                format_rekey(gb),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        });
+
+                        labeled_field(ui, "Prefer Hardware AES for Transfers", |ui| {
+                            let resp = toggle_switch(
+                                ui,
+                                &mut settings.prefer_aes_for_transfers,
+                                "AES-GCM / AES-CTR",
+                            );
+                            if resp {
+                                changed = true;
+                            }
+                        });
+                    });
+
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Applied on next SCP/SFTP connection. Hardware AES enables OpenSSH's 4 GiB default server rekey limit; values above 4 GiB also require raising RekeyLimit in sshd_config.",
+                        )
+                        .size(11.5)
+                        .color(t.text_tertiary),
                     );
 
                     ui.add_space(12.0);

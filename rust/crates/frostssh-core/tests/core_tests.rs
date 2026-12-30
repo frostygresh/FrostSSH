@@ -6,10 +6,11 @@ use std::collections::HashSet;
 use std::fs;
 
 use frostssh_core::{
-    AuthMethodType, DataProtector, HostProfile, SshKeyAlgorithm, SshKeyGeneratorService,
-    TerminalTypeCatalog, TunnelProfile, TunnelSpec, TunnelType, VaultData, VaultService,
-    WindowsDpapiProtector, combine_remote_path, get_parent_remote_path, parse_remote_ls,
-    resolve_default_local_directory,
+    AuthMethodType, BULK_TRANSFER_CHANNEL_BUFFER_SIZE, BULK_TRANSFER_CIPHER_ORDER,
+    BULK_TRANSFER_WINDOW_SIZE, DataProtector, HostProfile, SshKeyAlgorithm,
+    SshKeyGeneratorService, SshSessionProfile, TerminalTypeCatalog, TunnelProfile, TunnelSpec,
+    TunnelType, VaultData, VaultService, WindowsDpapiProtector, build_client_config,
+    combine_remote_path, get_parent_remote_path, parse_remote_ls, resolve_default_local_directory,
 };
 use tempfile::TempDir;
 
@@ -408,4 +409,84 @@ fn terminal_type_catalog_includes_common_terminal_types() {
     ] {
         assert!(names.contains(expected), "missing {expected}");
     }
+}
+
+/// Verifies `build_client_config` applies standard defaults for interactive sessions and raises
+/// rekey limits, prefers hardware AES ciphers, expands the SSH channel window, and enables
+/// `TCP_NODELAY` for bulk file-transfer sessions.
+#[test]
+fn build_client_config_applies_bulk_transfer_tuning_and_clamps_rekey_limits() {
+    let host = HostProfile {
+        keep_alive_seconds: 30,
+        ..Default::default()
+    };
+
+    let interactive = build_client_config(&host, SshSessionProfile::Interactive);
+    assert_eq!(interactive.limits.rekey_write_limit, 1usize << 30);
+    assert_eq!(interactive.limits.rekey_read_limit, 1usize << 30);
+    assert_eq!(interactive.channel_buffer_size, 512);
+    assert!(!interactive.nodelay);
+    assert_eq!(
+        interactive.preferred.cipher.first().map(|c| c.as_ref()),
+        Some("chacha20-poly1305@openssh.com")
+    );
+
+    let bulk_aes = build_client_config(
+        &host,
+        SshSessionProfile::BulkTransfer {
+            rekey_limit_gb: 4,
+            prefer_aes: true,
+        },
+    );
+    assert_eq!(bulk_aes.limits.rekey_write_limit, 4usize << 30);
+    assert_eq!(bulk_aes.limits.rekey_read_limit, 4usize << 30);
+    assert_eq!(bulk_aes.window_size, BULK_TRANSFER_WINDOW_SIZE);
+    assert_eq!(
+        bulk_aes.channel_buffer_size,
+        BULK_TRANSFER_CHANNEL_BUFFER_SIZE
+    );
+    assert!(bulk_aes.nodelay);
+    assert_eq!(bulk_aes.preferred.cipher.as_ref(), BULK_TRANSFER_CIPHER_ORDER);
+    assert_eq!(
+        bulk_aes.preferred.cipher.first().map(|c| c.as_ref()),
+        Some("aes256-gcm@openssh.com")
+    );
+    assert_eq!(
+        bulk_aes.preferred.cipher.last().map(|c| c.as_ref()),
+        Some("chacha20-poly1305@openssh.com")
+    );
+
+    // Clamping bounds and `prefer_aes: false` fallback
+    let bulk_low = build_client_config(
+        &host,
+        SshSessionProfile::BulkTransfer {
+            rekey_limit_gb: 0,
+            prefer_aes: false,
+        },
+    );
+    assert_eq!(bulk_low.limits.rekey_write_limit, 1usize << 30);
+    assert_eq!(
+        bulk_low.preferred.cipher.first().map(|c| c.as_ref()),
+        Some("chacha20-poly1305@openssh.com")
+    );
+
+    let bulk_high = build_client_config(
+        &host,
+        SshSessionProfile::BulkTransfer {
+            rekey_limit_gb: 99,
+            prefer_aes: true,
+        },
+    );
+    assert_eq!(bulk_high.limits.rekey_write_limit, 16usize << 30);
+    assert_eq!(bulk_high.limits.rekey_read_limit, 16usize << 30);
+}
+
+/// Verifies legacy C# WinUI 3 `vault.json` files without the new transfer-tuning keys deserialize
+/// cleanly with the 4 GiB / hardware-AES defaults.
+#[test]
+fn app_settings_defaults_transfer_tuning_when_absent_from_legacy_json() {
+    let legacy_json = r#"{"SchemaVersion":1,"Settings":{"FontSize":14}}"#;
+    let vault: VaultData = serde_json::from_str(legacy_json).expect("deserialize legacy");
+    assert_eq!(vault.settings.transfer_rekey_limit_gb, 4);
+    assert!(vault.settings.prefer_aes_for_transfers);
 }

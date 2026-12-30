@@ -30,7 +30,7 @@ use russh::ChannelMsg;
 use russh::client::Handle;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::FileAttributes;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::sync::{mpsc, watch};
 
 use crate::ls_parser::{
@@ -40,11 +40,14 @@ use crate::ls_parser::{
 use crate::models::{HostProfile, TransferProtocol};
 use crate::ssh_client::{
     DisconnectReasonSlot, FrostSshHandler, HostKeyApprovalCallback, RuntimeCredentials,
-    SshConnectionFactory,
+    SshConnectionFactory, SshSessionProfile,
 };
 
 /// Minimum interval between UI progress callback invocations (~25 updates/sec).
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(40);
+/// Local disk read/write buffer size (256 KiB) for SCP and SFTP file transfers, reducing
+/// Tokio blocking filesystem round-trips during multi-gigabyte copies.
+const TRANSFER_IO_BUFFER_SIZE: usize = 256 * 1024;
 /// Watchdog tick while waiting for a single SCP chunk write; triggers liveness and writer self-heal checks.
 const SCP_SELF_HEAL_WAIT: Duration = Duration::from_secs(5);
 /// Maximum time allowed without byte or window-adjustment progress before aborting a stalled transfer.
@@ -180,15 +183,21 @@ impl ScpTransferService {
     ) -> Result<String> {
         self.disconnect().await;
 
+        let settings = self.factory.vault().get_settings();
+        let transfer_profile = SshSessionProfile::BulkTransfer {
+            rekey_limit_gb: settings.transfer_rekey_limit_gb,
+            prefer_aes: settings.prefer_aes_for_transfers,
+        };
         let disconnect_slot: DisconnectReasonSlot = Arc::new(StdMutex::new(None));
         let handle = Arc::new(
             self.factory
-                .connect_with_disconnect_reason(
+                .connect_with_profile(
                     &host,
                     runtime_creds.as_ref(),
                     host_key_callback,
                     None,
                     disconnect_slot.clone(),
+                    transfer_profile,
                 )
                 .await?,
         );
@@ -352,7 +361,7 @@ impl ScpTransferService {
                 .await
                 .with_context(|| format!("SFTP create failed for {remote_path}"))?;
 
-            let mut buf = vec![0u8; 64 * 1024];
+            let mut buf = vec![0u8; TRANSFER_IO_BUFFER_SIZE];
             let mut sent: u64 = 0;
             let mut last_progress = Instant::now() - PROGRESS_THROTTLE;
             loop {
@@ -466,9 +475,10 @@ impl ScpTransferService {
                 .open(&remote_entry.full_path)
                 .await
                 .with_context(|| format!("SFTP open failed for {}", remote_entry.full_path))?;
-            let mut local = tokio::fs::File::create(&local_target).await?;
+            let local_file = tokio::fs::File::create(&local_target).await?;
+            let mut local = BufWriter::with_capacity(TRANSFER_IO_BUFFER_SIZE, local_file);
 
-            let mut buf = vec![0u8; 64 * 1024];
+            let mut buf = vec![0u8; TRANSFER_IO_BUFFER_SIZE];
             let mut received: u64 = 0;
             let mut last_progress = Instant::now() - PROGRESS_THROTTLE;
             loop {
@@ -1244,9 +1254,9 @@ where
         .check_ack_with_timeout(TRANSFER_STALL_TIMEOUT, cancel)
         .await?;
 
-    // Step 3: Stream file payload in 64 KiB local reads using cancel-safe partial writes.
+    // Step 3: Stream file payload in 256 KiB local reads using cancel-safe partial writes.
     let mut file = tokio::fs::File::open(local_path).await?;
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; TRANSFER_IO_BUFFER_SIZE];
     let mut sent = 0u64;
     let mut last_progress = Instant::now() - PROGRESS_THROTTLE;
     let mut total_recoveries = 0u32;
@@ -1506,14 +1516,16 @@ where
     writer.write_all(&[0u8]).await?;
     writer.flush().await?;
 
-    // Step 3: Stream exact `total_bytes` payload to disk.
-    let mut file = tokio::fs::File::create(local_target).await?;
+    // Step 3: Stream exact `total_bytes` payload to disk via a 256 KiB buffered writer to coalesce
+    // incoming 32 KiB SSH channel packets into fewer blocking filesystem writes.
+    let raw_file = tokio::fs::File::create(local_target).await?;
+    let mut file = BufWriter::with_capacity(TRANSFER_IO_BUFFER_SIZE, raw_file);
     let mut remaining = total_bytes;
     let mut received = 0u64;
     let mut last_progress = Instant::now() - PROGRESS_THROTTLE;
 
     while remaining > 0 {
-        let to_read = (remaining as usize).min(64 * 1024);
+        let to_read = (remaining as usize).min(TRANSFER_IO_BUFFER_SIZE);
         let chunk = tokio::select! {
             biased;
             _ = wait_cancelled(cancel) => {

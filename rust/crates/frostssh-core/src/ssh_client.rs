@@ -16,6 +16,7 @@
 //! - **Disconnect Diagnostics**: Transport errors and remote `SSH_MSG_DISCONNECT` reasons are
 //!   recorded in [`DisconnectReasonSlot`] so long-running transfers can surface actionable causes.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -27,12 +28,100 @@ use russh::client::{
     self, AuthResult, ChannelOpenHandle, DisconnectReason, Handle, KeyboardInteractiveAuthResponse,
 };
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key};
-use russh::{Channel, client::Msg};
+use russh::{Channel, Limits, Preferred, cipher, client::Msg};
 use tokio::net::TcpStream;
 use tokio::sync::RwLock;
 
 use crate::models::{AuthMethodType, HostProfile};
 use crate::vault::VaultService;
+
+/// Minimum allowed client-side SSH rekey threshold for bulk transfers (1 GiB, matching RFC 4253 §9).
+pub const MIN_TRANSFER_REKEY_LIMIT_GB: u32 = 1;
+/// Maximum allowed client-side SSH rekey threshold for bulk transfers (16 GiB, staying well inside
+/// RFC 4344 / NIST SP 800-38D nonce and block safety bounds for AES-GCM/AES-CTR).
+pub const MAX_TRANSFER_REKEY_LIMIT_GB: u32 = 16;
+/// SSH channel receive window size (8 MiB) used on [`SshSessionProfile::BulkTransfer`] connections
+/// to keep high-bandwidth / higher-latency file downloads saturated.
+pub const BULK_TRANSFER_WINDOW_SIZE: u32 = 8 * 1024 * 1024;
+/// Per-channel message queue capacity used on [`SshSessionProfile::BulkTransfer`] connections.
+pub const BULK_TRANSFER_CHANNEL_BUFFER_SIZE: usize = 1024;
+
+/// Cipher preference list for high-throughput file transfers: prioritizes hardware-accelerated
+/// 16-byte AES ciphers (which also unlock OpenSSH's built-in 4 GiB default `RekeyLimit`) while
+/// retaining `chacha20-poly1305@openssh.com` as a fallback for AES-disabled servers.
+pub const BULK_TRANSFER_CIPHER_ORDER: &[cipher::Name] = &[
+    cipher::AES_256_GCM,
+    cipher::AES_128_GCM,
+    cipher::AES_256_CTR,
+    cipher::AES_192_CTR,
+    cipher::AES_128_CTR,
+    cipher::CHACHA20_POLY1305,
+];
+
+/// Transport tuning profile applied when constructing a `russh::client::Config`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshSessionProfile {
+    /// Standard configuration for interactive PTY terminals and SSH port-forwarding tunnels.
+    Interactive,
+    /// Throughput-oriented configuration for SCP/SFTP file transfer sessions:
+    /// raises the client rekey byte threshold, optionally prioritizes AES-GCM/AES-CTR ciphers,
+    /// expands the SSH flow-control window to 8 MiB, and enables `TCP_NODELAY`.
+    BulkTransfer {
+        /// Client-side SSH key re-exchange byte threshold in GiB (clamped to `1..=16`).
+        rekey_limit_gb: u32,
+        /// When `true`, advertises [`BULK_TRANSFER_CIPHER_ORDER`] ahead of `chacha20-poly1305`.
+        prefer_aes: bool,
+    },
+}
+
+/// Converts a clamped rekey threshold in GiB into a byte count safely across 32-bit and 64-bit targets.
+fn rekey_limit_gb_to_bytes(rekey_limit_gb: u32) -> usize {
+    let clamped = rekey_limit_gb.clamp(MIN_TRANSFER_REKEY_LIMIT_GB, MAX_TRANSFER_REKEY_LIMIT_GB);
+    let bytes = u64::from(clamped).saturating_mul(1u64 << 30);
+    usize::try_from(bytes).unwrap_or(usize::MAX)
+}
+
+/// Builds a `russh::client::Config` tailored to `host` and `profile`.
+///
+/// Separated from network I/O so transport tuning (rekey limits, cipher preference, channel window,
+/// keepalives, and `TCP_NODELAY`) can be verified directly in unit tests.
+pub fn build_client_config(host: &HostProfile, profile: SshSessionProfile) -> client::Config {
+    let mut config = client::Config::default();
+    // Disable inactivity disconnect so idle terminals and tunnels stay alive indefinitely;
+    // liveness is instead managed by explicit SSH keepalive probes below.
+    config.inactivity_timeout = None;
+    // Generous per-channel message queue to absorb bursts of WindowAdjusted/Data packets.
+    config.channel_buffer_size = 512;
+    if host.keep_alive_seconds > 0 {
+        config.keepalive_interval = Some(Duration::from_secs(u64::from(host.keep_alive_seconds)));
+        config.keepalive_max = 3;
+    }
+
+    if let SshSessionProfile::BulkTransfer {
+        rekey_limit_gb,
+        prefer_aes,
+    } = profile
+    {
+        let limit_bytes = rekey_limit_gb_to_bytes(rekey_limit_gb);
+        config.limits = Limits {
+            rekey_write_limit: limit_bytes,
+            rekey_read_limit: limit_bytes,
+            rekey_time_limit: Duration::from_secs(3600),
+        };
+        config.window_size = BULK_TRANSFER_WINDOW_SIZE;
+        config.channel_buffer_size = BULK_TRANSFER_CHANNEL_BUFFER_SIZE;
+        // Disable Nagle's algorithm so WindowAdjusted, SCP ACKs, and SFTP packets are sent
+        // immediately instead of stalling on Nagle + Delayed-ACK interactions.
+        config.nodelay = true;
+        if prefer_aes {
+            let mut preferred = Preferred::default();
+            preferred.cipher = Cow::Borrowed(BULK_TRANSFER_CIPHER_ORDER);
+            config.preferred = preferred;
+        }
+    }
+
+    config
+}
 
 /// Host key metadata presented to the user during Trust-On-First-Use (TOFU) verification
 /// or host-key-change warnings.
@@ -319,6 +408,9 @@ impl SshConnectionFactory {
     /// Opens an authenticated `russh` session to `host`, populating `disconnect_reason`
     /// if the transport later disconnects with an error or remote `SSH_MSG_DISCONNECT`.
     ///
+    /// Uses [`SshSessionProfile::Interactive`]. For high-throughput SCP/SFTP sessions, call
+    /// [`Self::connect_with_profile`].
+    ///
     /// # Errors
     /// Returns an error if the hostname is blank, TCP/SSH handshake times out (20 s), host key
     /// verification is rejected, required vault credentials/keys are missing or fail to unlock,
@@ -331,22 +423,40 @@ impl SshConnectionFactory {
         remote_forwards: Option<RemoteForwardMap>,
         disconnect_reason: DisconnectReasonSlot,
     ) -> Result<Handle<FrostSshHandler>> {
+        self.connect_with_profile(
+            host,
+            runtime_creds,
+            host_key_callback,
+            remote_forwards,
+            disconnect_reason,
+            SshSessionProfile::Interactive,
+        )
+        .await
+    }
+
+    /// Opens an authenticated `russh` session to `host` using the specified [`SshSessionProfile`],
+    /// populating `disconnect_reason` if the transport later disconnects with an error or remote
+    /// `SSH_MSG_DISCONNECT`.
+    ///
+    /// # Errors
+    /// Returns an error if the hostname is blank, TCP/SSH handshake times out (20 s), host key
+    /// verification is rejected, required vault credentials/keys are missing or fail to unlock,
+    /// or the server rejects authentication.
+    pub async fn connect_with_profile(
+        &self,
+        host: &HostProfile,
+        runtime_creds: Option<&RuntimeCredentials>,
+        host_key_callback: Option<HostKeyApprovalCallback>,
+        remote_forwards: Option<RemoteForwardMap>,
+        disconnect_reason: DisconnectReasonSlot,
+        profile: SshSessionProfile,
+    ) -> Result<Handle<FrostSshHandler>> {
         let hostname = host.hostname.trim();
         if hostname.is_empty() {
             return Err(anyhow!("Hostname cannot be empty."));
         }
 
-        let mut config = client::Config::default();
-        // Disable inactivity disconnect so idle terminals and tunnels stay alive indefinitely;
-        // liveness is instead managed by explicit SSH keepalive probes below.
-        config.inactivity_timeout = None;
-        // Generous per-channel message queue to absorb bursts of WindowAdjusted/Data packets.
-        config.channel_buffer_size = 512;
-        if host.keep_alive_seconds > 0 {
-            config.keepalive_interval = Some(Duration::from_secs(u64::from(host.keep_alive_seconds)));
-            config.keepalive_max = 3;
-        }
-        let config = Arc::new(config);
+        let config = Arc::new(build_client_config(host, profile));
 
         let forwards = remote_forwards.unwrap_or_else(|| Arc::new(RwLock::new(HashMap::new())));
         let handler = FrostSshHandler::new(

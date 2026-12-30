@@ -14,8 +14,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use frostssh_core::{SshKeyAlgorithm, SshKeyGeneratorService, TransferCancelToken};
 use frostssh_core::scp_sftp::scp_upload_file;
+use frostssh_core::{
+    HostProfile, SshKeyAlgorithm, SshKeyGeneratorService, SshSessionProfile, TransferCancelToken,
+    build_client_config,
+};
 use russh::keys::{PublicKeyOrCertificate, decode_secret_key};
 use russh::server::{self, Auth, ChannelOpenHandle, Msg, Server as _, Session};
 use russh::{Channel, ChannelId, Limits, client};
@@ -366,6 +369,59 @@ async fn scp_upload_survives_multiple_mid_transfer_rekeys() {
     .expect("SCP upload with rekeying timed out");
 
     res.expect("SCP upload failed across mid-transfer rekeys");
+    assert_eq!(received.load(Ordering::SeqCst), size as u64 + 1);
+    server_task.abort();
+}
+
+/// Verifies that an SCP upload using [`SshSessionProfile::BulkTransfer`] (AES-GCM/CTR preferred,
+/// 4 GiB client rekey threshold, 8 MiB channel window, and `TCP_NODELAY`) negotiates and transfers
+/// payload cleanly end-to-end against an SSH server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scp_upload_succeeds_with_bulk_transfer_aes_profile() {
+    let size = 4 * 1024 * 1024usize;
+    let tmp = create_temp_payload(size);
+    let received = Arc::new(AtomicU64::new(0));
+
+    let srv = MockScpServer {
+        header_seen: Arc::new(AtomicBool::new(false)),
+        payload_bytes_received: received.clone(),
+        expected_payload_bytes: size as u64,
+        fail_after_bytes: None,
+        failed: Arc::new(AtomicBool::new(false)),
+        slow_delay: None,
+    };
+
+    let (addr, server_task) = start_mock_server(srv, 512 * 1024).await;
+    let host = HostProfile::default();
+    let cfg = build_client_config(
+        &host,
+        SshSessionProfile::BulkTransfer {
+            rekey_limit_gb: 4,
+            prefer_aes: true,
+        },
+    );
+    let mut handle = client::connect(Arc::new(cfg), addr, AcceptAllClient)
+        .await
+        .expect("connect with BulkTransfer profile");
+    let auth = handle.authenticate_password("user", "pass").await.unwrap();
+    assert!(matches!(auth, client::AuthResult::Success));
+
+    let res = tokio::time::timeout(
+        Duration::from_secs(20),
+        scp_upload_file(
+            &handle,
+            tmp.path(),
+            "/tmp/bulk.bin",
+            "bulk.bin",
+            size as u64,
+            None,
+            &mut |_| {},
+        ),
+    )
+    .await
+    .expect("SCP bulk upload timed out");
+
+    res.expect("SCP bulk upload failed");
     assert_eq!(received.load(Ordering::SeqCst), size as u64 + 1);
     server_task.abort();
 }

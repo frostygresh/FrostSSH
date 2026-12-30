@@ -317,6 +317,10 @@ fn default_app_theme() -> String {
     "System".to_string()
 }
 
+fn default_transfer_rekey_limit_gb() -> u32 {
+    4
+}
+
 fn default_schema_version() -> i32 {
     1
 }
@@ -608,6 +612,18 @@ pub struct AppSettings {
     pub app_theme: String,
     /// Preferred gallery layout for the Hosts page.
     pub hosts_view_mode: HostsViewMode,
+    /// Client-side SSH key re-exchange byte threshold in GiB for SCP/SFTP file-transfer sessions (`1..=16`, default `4`).
+    #[serde(default = "default_transfer_rekey_limit_gb")]
+    pub transfer_rekey_limit_gb: u32,
+    /// When `true`, SCP/SFTP sessions prefer hardware-accelerated AES ciphers (`aes256-gcm`, `aes256-ctr`)
+    /// ahead of `chacha20-poly1305` for higher bulk throughput and OpenSSH's 4 GiB default server rekey limit.
+    #[serde(default = "default_true")]
+    pub prefer_aes_for_transfers: bool,
+}
+
+impl AppSettings {
+    /// Curated SSH rekey threshold presets (in GiB) offered in the Settings UI for file transfers.
+    pub const TRANSFER_REKEY_LIMIT_OPTIONS_GB: &'static [u32] = &[1, 2, 4, 8, 16];
 }
 
 impl Default for AppSettings {
@@ -626,6 +642,8 @@ impl Default for AppSettings {
             strict_host_key_checking: true,
             app_theme: default_app_theme(),
             hosts_view_mode: HostsViewMode::List,
+            transfer_rekey_limit_gb: default_transfer_rekey_limit_gb(),
+            prefer_aes_for_transfers: true,
         }
     }
 }

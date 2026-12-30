@@ -50,7 +50,10 @@ pub use models::*;
 pub use scp_sftp::{ScpTransferService, TransferCancelToken};
 pub use security::{DataProtector, WindowsDpapiProtector};
 pub use ssh_client::{
-    HostKeyApprovalCallback, HostKeyPromptInfo, RuntimeCredentials, SshConnectionFactory,
+    BULK_TRANSFER_CHANNEL_BUFFER_SIZE, BULK_TRANSFER_CIPHER_ORDER, BULK_TRANSFER_WINDOW_SIZE,
+    HostKeyApprovalCallback, HostKeyPromptInfo, MAX_TRANSFER_REKEY_LIMIT_GB,
+    MIN_TRANSFER_REKEY_LIMIT_GB, RuntimeCredentials, SshConnectionFactory, SshSessionProfile,
+    build_client_config,
 };
 pub use terminal::{
     SessionConnectionState, TerminalCommand, TerminalEvent, TerminalSessionHandle,
