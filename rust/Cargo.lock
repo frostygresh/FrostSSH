@@ -1832,7 +1832,7 @@ dependencies = [
 
 [[package]]
 name = "frostssh-app"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1852,7 +1852,7 @@ dependencies = [
 
 [[package]]
 name = "frostssh-core"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "base64",
