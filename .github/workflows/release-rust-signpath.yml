@@ -185,14 +185,13 @@ jobs:
           }
           $shouldSign = ($requested -ne "none") -and ($env:HAS_TOKEN -eq "true") -and ($env:HAS_ORG -eq "true")
           if (($requested -ne "none") -and -not $shouldSign) {
-            if ("${{ github.event_name }}" -eq "push") {
-              throw "SIGNPATH_API_TOKEN secret and SIGNPATH_ORGANIZATION_ID variable must be configured before publishing a signed tag release."
-            }
-            Write-Warning "SIGNPATH_API_TOKEN or SIGNPATH_ORGANIZATION_ID is not set; skipping SignPath signing for this dry run."
+            Write-Warning "SIGNPATH_API_TOKEN or SIGNPATH_ORGANIZATION_ID is not configured yet; skipping SignPath signing."
           }
           "policy=$requested" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "should_sign=$($shouldSign.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          $pub = ("${{ github.event_name }}" -eq "push") -or ("${{ inputs.publish_release }}" -eq "true")
+          # On tag pushes, only auto-publish to GitHub Releases once SignPath signing is configured
+          # so manually published pre-SignPath releases are not overwritten with unsigned files.
+          $pub = (("${{ github.event_name }}" -eq "push") -and $shouldSign) -or ("${{ inputs.publish_release }}" -eq "true")
           "publish=$($pub.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Submit signing request to SignPath

@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.0.6",
+    [string]$Version = "1.0.7",
     [ValidateSet("x64", "arm64", "all")]
     [string]$Arch = "x64",
     [switch]$SkipCargoBuild
