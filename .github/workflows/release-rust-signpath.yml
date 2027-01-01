@@ -1,0 +1,299 @@
+name: Release & Sign FrostSSH (Rust)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (blank = read rust/Cargo.toml)'
+        required: false
+        default: ''
+        type: string
+      signing_policy:
+        description: 'SignPath signing policy slug'
+        required: true
+        default: 'test-signing'
+        type: choice
+        options:
+          - test-signing
+          - release-signing
+          - none
+      publish_release:
+        description: 'Create or update GitHub Release with the built/signed assets'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  # 1. Native Windows x64 + ARM64 builds & full workspace tests on GitHub-hosted runners.
+  build:
+    name: Build & Test (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            rid: win-x64
+          - arch: arm64
+            runner: windows-11-arm
+            rust_target: aarch64-pc-windows-msvc
+            rid: win-arm64
+    outputs:
+      version: ${{ steps.resolve_version.outputs.version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: resolve_version
+        shell: pwsh
+        run: |
+          $v = "${{ inputs.version }}".Trim()
+          if (-not $v -and "${{ github.ref_type }}" -eq "tag") {
+            $v = "${{ github.ref_name }}".TrimStart('v')
+          }
+          if (-not $v) {
+            $cargoToml = Get-Content "rust/Cargo.toml" -Raw
+            if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $v = $Matches[1]
+            } else {
+              throw "Could not resolve version from rust/Cargo.toml"
+            }
+          }
+          if ($v -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Version '$v' must match MAJOR.MINOR.PATCH (e.g. 1.0.7)"
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved version: $v"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Set up .NET SDK for WiX Toolset
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Run Rust workspace tests
+        shell: pwsh
+        run: cargo test --manifest-path rust\Cargo.toml --workspace
+
+      - name: Restore WiX local tool
+        shell: pwsh
+        run: dotnet tool restore
+
+      - name: Build Rust release binary, MSI installer, and portable ZIP
+        shell: pwsh
+        run: |
+          .\Installer\build-rust-installer.ps1 `
+            -Version "${{ steps.resolve_version.outputs.version }}" `
+            -Arch "${{ matrix.arch }}"
+
+      - name: Verify PE machine architecture
+        shell: pwsh
+        run: |
+          $exe = "rust\target\release\frostssh.exe"
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          $expected = if ("${{ matrix.arch }}" -eq "arm64") { 0xAA64 } else { 0x8664 }
+          Write-Host ("{0}: PE machine = 0x{1:X4} (expected 0x{2:X4})" -f "${{ matrix.arch }}", $machine, $expected)
+          if ($machine -ne $expected) {
+            throw "Unexpected PE machine header!"
+          }
+
+      - name: Upload per-architecture unsigned packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-${{ matrix.rid }}
+          path: |
+            artifacts/FrostSSH-Rust-v${{ steps.resolve_version.outputs.version }}-${{ matrix.rid }}.msi
+            artifacts/FrostSSH-Rust-v${{ steps.resolve_version.outputs.version }}-${{ matrix.rid }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  # 2. Combine x64 + ARM64 installers & portable ZIPs into a single SignPath provenance artifact.
+  bundle-unsigned:
+    name: Bundle Unsigned Release Artifacts
+    needs: build
+    runs-on: ubuntu-latest
+    outputs:
+      artifact_id: ${{ steps.upload_bundle.outputs.artifact-id }}
+      version: ${{ needs.build.outputs.version }}
+
+    steps:
+      - name: Download x64 unsigned packages
+        uses: actions/download-artifact@v4
+        with:
+          name: unsigned-win-x64
+          path: unsigned-bundle
+
+      - name: Download ARM64 unsigned packages
+        uses: actions/download-artifact@v4
+        with:
+          name: unsigned-win-arm64
+          path: unsigned-bundle
+
+      - name: List bundled files
+        run: ls -la unsigned-bundle
+
+      - name: Upload combined unsigned bundle for SignPath
+        id: upload_bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: frostssh-unsigned-release-v${{ needs.build.outputs.version }}
+          path: unsigned-bundle/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # 3. Submit to SignPath Foundation, verify Authenticode signatures, and publish GitHub Release.
+  sign-and-publish:
+    name: Sign with SignPath & Publish Release
+    needs: bundle-unsigned
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Determine effective signing policy
+        id: policy
+        shell: pwsh
+        env:
+          HAS_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+          HAS_ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        run: |
+          $requested = if ("${{ github.event_name }}" -eq "push") {
+            "release-signing"
+          } else {
+            "${{ inputs.signing_policy }}"
+          }
+          $shouldSign = ($requested -ne "none") -and ($env:HAS_TOKEN -eq "true") -and ($env:HAS_ORG -eq "true")
+          if (($requested -ne "none") -and -not $shouldSign) {
+            if ("${{ github.event_name }}" -eq "push") {
+              throw "SIGNPATH_API_TOKEN secret and SIGNPATH_ORGANIZATION_ID variable must be configured before publishing a signed tag release."
+            }
+            Write-Warning "SIGNPATH_API_TOKEN or SIGNPATH_ORGANIZATION_ID is not set; skipping SignPath signing for this dry run."
+          }
+          "policy=$requested" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "should_sign=$($shouldSign.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $pub = ("${{ github.event_name }}" -eq "push") -or ("${{ inputs.publish_release }}" -eq "true")
+          "publish=$($pub.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Submit signing request to SignPath
+        if: steps.policy.outputs.should_sign == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'frostssh' }}
+          signing-policy-slug: ${{ steps.policy.outputs.policy }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG || 'frostssh-release-bundle' }}
+          github-artifact-id: ${{ needs.bundle-unsigned.outputs.artifact_id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-raw
+
+      - name: Unpack signed artifacts
+        if: steps.policy.outputs.should_sign == 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-files | Out-Null
+          $zips = @(Get-ChildItem signed-raw -Filter "*.zip")
+          if ($zips.Count -eq 1 -and -not (Get-ChildItem signed-raw -Filter "*.msi")) {
+            Expand-Archive -Path $zips[0].FullName -DestinationPath release-files -Force
+          } else {
+            Copy-Item signed-raw\* release-files\ -Force
+          }
+          Get-ChildItem release-files | Format-Table Name, Length
+
+      - name: Fallback to unsigned bundle when signing is skipped
+        if: steps.policy.outputs.should_sign != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: frostssh-unsigned-release-v${{ needs.bundle-unsigned.outputs.version }}
+          path: release-files
+
+      - name: Verify Authenticode signatures on MSIs and embedded EXEs
+        if: steps.policy.outputs.should_sign == 'true'
+        shell: pwsh
+        run: |
+          $requireValid = ("${{ steps.policy.outputs.policy }}" -eq "release-signing")
+          $msis = Get-ChildItem release-files -Filter "*.msi"
+          foreach ($msi in $msis) {
+            $sig = Get-AuthenticodeSignature $msi.FullName
+            Write-Host ("{0}: Status={1}, Signer={2}" -f $msi.Name, $sig.Status, $sig.SignerCertificate.Subject)
+            if ($null -eq $sig.SignerCertificate) {
+              throw "MSI $($msi.Name) is not signed!"
+            }
+            if ($requireValid -and $sig.Status -ne "Valid") {
+              throw "MSI $($msi.Name) signature is not Valid ($($sig.Status): $($sig.StatusMessage))"
+            }
+          }
+
+          $zips = Get-ChildItem release-files -Filter "*.zip"
+          foreach ($zip in $zips) {
+            $tmp = Join-Path $env:RUNNER_TEMP ("verify-" + $zip.BaseName)
+            if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
+            Expand-Archive -Path $zip.FullName -DestinationPath $tmp -Force
+            $exe = Join-Path $tmp "FrostSSH.exe"
+            $sig = Get-AuthenticodeSignature $exe
+            Write-Host ("{0} -> FrostSSH.exe: Status={1}, Signer={2}" -f $zip.Name, $sig.Status, $sig.SignerCertificate.Subject)
+            if ($null -eq $sig.SignerCertificate) {
+              throw "FrostSSH.exe inside $($zip.Name) is not signed!"
+            }
+            if ($requireValid -and $sig.Status -ne "Valid") {
+              throw "FrostSSH.exe inside $($zip.Name) signature is not Valid ($($sig.Status): $($sig.StatusMessage))"
+            }
+          }
+
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $lines = Get-ChildItem release-files -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+            "$h  $($_.Name)"
+          }
+          $lines | Set-Content -Path "release-files\SHA256SUMS.txt" -Encoding ascii
+          Get-Content "release-files\SHA256SUMS.txt"
+
+      - name: Upload final release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frostssh-release-v${{ needs.bundle-unsigned.outputs.version }}-${{ steps.policy.outputs.policy }}
+          path: release-files/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: steps.policy.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.bundle-unsigned.outputs.version }}
+          name: FrostSSH v${{ needs.bundle-unsigned.outputs.version }} (Rust Native)
+          generate_release_notes: true
+          body: |
+            Windows x64 and ARM64 MSI installers and portable ZIP archives built on GitHub-hosted runners.
+
+            Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+          files: |
+            release-files/FrostSSH-Rust-v${{ needs.bundle-unsigned.outputs.version }}-win-x64.msi
+            release-files/FrostSSH-Rust-v${{ needs.bundle-unsigned.outputs.version }}-win-x64.zip
+            release-files/FrostSSH-Rust-v${{ needs.bundle-unsigned.outputs.version }}-win-arm64.msi
+            release-files/FrostSSH-Rust-v${{ needs.bundle-unsigned.outputs.version }}-win-arm64.zip
+            release-files/SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

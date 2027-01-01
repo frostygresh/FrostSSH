@@ -160,6 +160,12 @@ dotnet tool restore
 
 ---
 
+## Code Signing
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See [SIGNING_POLICY.md](SIGNING_POLICY.md) for the full code signing and privacy policy.
+
+---
+
 ## License
 
 FrostSSH is free software licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [LICENSE](LICENSE) for the full license text.

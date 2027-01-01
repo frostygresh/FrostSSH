@@ -12,7 +12,10 @@ $env:DOTNET_CLI_TELEMETRY_OPTOUT = "1"
 function Find-VsInstallRoot {
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
     if (Test-Path $vswhere) {
-        $installPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+        $installPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath 2>$null
+        if (-not $installPath -or -not (Test-Path $installPath)) {
+            $installPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+        }
         if ($installPath -and (Test-Path $installPath)) { return $installPath }
     }
 
@@ -28,7 +31,8 @@ function Find-VsInstallRoot {
         if (-not (Test-Path $vsRoot)) { continue }
         foreach ($verDir in (Get-ChildItem $vsRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
             foreach ($editionDir in (Get-ChildItem $verDir.FullName -Directory -ErrorAction SilentlyContinue)) {
-                if (Test-Path (Join-Path $editionDir.FullName "VC\Auxiliary\Build\vcvars64.bat")) {
+                if ((Test-Path (Join-Path $editionDir.FullName "VC\Auxiliary\Build\vcvars64.bat")) -or
+                    (Test-Path (Join-Path $editionDir.FullName "VC\Auxiliary\Build\vcvarsarm64.bat"))) {
                     return $editionDir.FullName
                 }
             }
@@ -104,13 +108,18 @@ foreach ($t in $selectedTargets) {
     if (-not $SkipCargoBuild) {
         Write-Host "Building Rust release binary ($($t.Label) / $($t.RustTarget))..."
         $vcvars64 = if ($vsRoot) { Join-Path $vsRoot "VC\Auxiliary\Build\vcvars64.bat" } else { $null }
+        $vcvarsArm64Native = if ($vsRoot) { Join-Path $vsRoot "VC\Auxiliary\Build\vcvarsarm64.bat" } else { $null }
         $vcvarsArm64 = if ($vsRoot) { Join-Path $vsRoot "VC\Auxiliary\Build\vcvarsamd64_arm64.bat" } else { $null }
         $targetArg = if ($isNativeHost) { "" } else { " --target $($t.RustTarget)" }
         $cargoCmd = "cargo build --release --manifest-path rust\Cargo.toml$targetArg --bin frostssh"
 
         $tempLinkerBat = $null
         $envLines = @()
-        $vcvarsToUse = $vcvars64
+        $vcvarsToUse = if ($isNativeHost -and $hostArch -eq "arm64" -and $vcvarsArm64Native -and (Test-Path $vcvarsArm64Native)) {
+            $vcvarsArm64Native
+        } else {
+            $vcvars64
+        }
 
         if ($t.Arch -eq "arm64" -and -not $isNativeHost) {
             $arm64Check = if ($vsRoot) { Find-Arm64CrossLinkerSetup -VsRoot $vsRoot } else { $null }
