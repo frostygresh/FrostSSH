@@ -33,7 +33,7 @@ FrostSSH is a local desktop SSH client. It does **not** collect telemetry, usage
 
 ## SignPath Setup Guide (Maintainer Reference)
 
-Once your project application is approved at [signpath.org](https://signpath.org/projects/submit/):
+Once your project application is approved at [signpath.org](https://signpath.org/):
 
 1. **Install the SignPath GitHub App** on `frostygresh/FrostSSH`.
 2. **Create a Project** in [app.signpath.io](https://app.signpath.io) with slug `frostssh`.
