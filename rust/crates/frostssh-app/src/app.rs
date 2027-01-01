@@ -24,11 +24,11 @@ use std::sync::Arc;
 
 use egui::RichText;
 use frostssh_core::{
-    AuthMethodType, HostKeyApprovalCallback, HostProfile, RemoteFileEntry, RuntimeCredentials,
-    ScpTransferService, SessionConnectionState, SshConnectionFactory, SshKeyAlgorithm,
-    SshKeyGeneratorService, TerminalEvent, TerminalSessionHandle, TransferCancelToken,
-    TransferProtocol, TransferProgress, TunnelManagerService, TunnelProfile, TunnelRunState,
-    TunnelType, VaultService, combine_remote_path, format_file_size,
+    AuthMethodType, HostKeyApprovalCallback, HostProfile, RemoteFileEntry, ResourceMonitorStatus,
+    RuntimeCredentials, ScpTransferService, SessionConnectionState, SshConnectionFactory,
+    SshKeyAlgorithm, SshKeyGeneratorService, TerminalEvent, TerminalSessionHandle,
+    TransferCancelToken, TransferProtocol, TransferProgress, TunnelManagerService, TunnelProfile,
+    TunnelRunState, TunnelType, VaultService, combine_remote_path, format_file_size,
     resolve_default_local_directory, spawn_terminal_session,
 };
 use tokio::runtime::Runtime;
@@ -95,6 +95,13 @@ pub struct TerminalTab {
     pub handle: Option<TerminalSessionHandle>,
     /// Unbounded channel receiving PTY output and lifecycle events from the Tokio SSH task.
     pub events_rx: Option<mpsc::UnboundedReceiver<TerminalEvent>>,
+    /// Latest remote CPU/memory/swap resource monitor status or telemetry snapshot.
+    pub resource_monitor: ResourceMonitorStatus,
+    /// Whether the UI has currently requested active resource monitoring on this tab's backend.
+    pub resource_monitor_requested: bool,
+    /// Latched when the remote host reports it does not expose Linux `/proc` stats, preventing
+    /// repeated probes on tab switches until the user reconnects.
+    pub resource_monitor_unsupported: bool,
     /// Pure-Rust VT100 terminal emulator widget rendering this tab's screen buffer.
     pub widget: TerminalEmulatorWidget,
 }
@@ -638,6 +645,9 @@ impl FrostSshApp {
             font_size_override: None,
             handle: Some(handle),
             events_rx: Some(events_rx),
+            resource_monitor: ResourceMonitorStatus::Disabled,
+            resource_monitor_requested: false,
+            resource_monitor_unsupported: false,
             widget,
         };
 
@@ -678,6 +688,9 @@ impl FrostSshApp {
         tab.events_rx = Some(events_rx);
         tab.state = SessionConnectionState::Connecting;
         tab.status_line = "Reconnecting...".to_string();
+        tab.resource_monitor = ResourceMonitorStatus::Disabled;
+        tab.resource_monitor_requested = false;
+        tab.resource_monitor_unsupported = false;
     }
 
     /// Disconnects and removes terminal tab `idx`, clamping `active_terminal_idx` in bounds.
@@ -1345,8 +1358,14 @@ impl FrostSshApp {
                                         u32::from(tab.widget.rows()),
                                     );
                                 }
-                            } else if st == SessionConnectionState::Disconnected {
-                                tab.status_line = "Disconnected.".to_string();
+                            } else if st == SessionConnectionState::Disconnected
+                                || st == SessionConnectionState::Error
+                            {
+                                if st == SessionConnectionState::Disconnected {
+                                    tab.status_line = "Disconnected.".to_string();
+                                }
+                                tab.resource_monitor = ResourceMonitorStatus::Disabled;
+                                tab.resource_monitor_requested = false;
                             }
                         }
                         TerminalEvent::StatusMessage(msg) => {
@@ -1358,7 +1377,35 @@ impl FrostSshApp {
                         TerminalEvent::AttachedTunnelsChanged(n) => {
                             tab.attached_tunnels = n;
                         }
+                        TerminalEvent::ResourceMonitorUpdated(status) => {
+                            if matches!(status, ResourceMonitorStatus::Unsupported) {
+                                tab.resource_monitor_unsupported = true;
+                                tab.resource_monitor_requested = false;
+                            }
+                            tab.resource_monitor = status;
+                        }
                     }
+                }
+            }
+        }
+
+        // Ensure only the currently active connected terminal tab polls remote resources when
+        // the monitor bar is enabled and the user is viewing the Terminal workspace.
+        let monitor_enabled = self.vault.get_settings().show_terminal_resource_monitor;
+        let on_terminal_page = self.active_page == NavPage::Terminal;
+        for (idx, tab) in self.terminal_tabs.iter_mut().enumerate() {
+            let should_run = monitor_enabled
+                && on_terminal_page
+                && idx == self.active_terminal_idx
+                && tab.state == SessionConnectionState::Connected
+                && !tab.resource_monitor_unsupported;
+            if should_run != tab.resource_monitor_requested {
+                tab.resource_monitor_requested = should_run;
+                if let Some(ref handle) = tab.handle {
+                    handle.set_resource_monitor(should_run);
+                }
+                if !should_run && !tab.resource_monitor_unsupported {
+                    tab.resource_monitor = ResourceMonitorStatus::Disabled;
                 }
             }
         }

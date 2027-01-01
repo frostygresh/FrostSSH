@@ -13,15 +13,21 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use russh::ChannelMsg;
-use tokio::sync::mpsc;
+use russh::client::Handle;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::models::HostProfile;
+use crate::resource_monitor::{
+    REMOTE_RESOURCE_POLL_SCRIPT, ResourceMonitorStatus, ResourceParseOutput, ResourceStreamParser,
+};
 use crate::ssh_client::{
-    HostKeyApprovalCallback, RemoteForwardMap, RuntimeCredentials, SshConnectionFactory,
+    FrostSshHandler, HostKeyApprovalCallback, RemoteForwardMap, RuntimeCredentials,
+    SshConnectionFactory,
 };
 use crate::tunnel::{ActiveForwardGuard, start_forward_on_handle};
 use crate::vault::VaultService;
@@ -51,6 +57,8 @@ pub enum TerminalCommand {
         /// Visible row count (height in lines).
         rows: u32,
     },
+    /// Enables or disables the background remote CPU/memory/swap resource monitor channel.
+    SetResourceMonitor(bool),
     /// Requests a graceful EOF + channel close and SSH disconnect.
     Disconnect,
 }
@@ -68,6 +76,8 @@ pub enum TerminalEvent {
     Error(String),
     /// Updated count of host-scoped auto-start tunnels currently piggybacking on this SSH session.
     AttachedTunnelsChanged(usize),
+    /// Updated remote CPU/memory/swap monitor status or telemetry snapshot.
+    ResourceMonitorUpdated(ResourceMonitorStatus),
 }
 
 /// Handle controlling a running SSH terminal task created by [`spawn_terminal_session`].
@@ -92,10 +102,141 @@ impl TerminalSessionHandle {
         }
     }
 
+    /// Enables or disables remote CPU/memory/swap telemetry collection on this session.
+    pub fn set_resource_monitor(&self, enabled: bool) {
+        let _ = self.cmd_tx.send(TerminalCommand::SetResourceMonitor(enabled));
+    }
+
     /// Signals the background session task to close the shell channel, stop attached tunnels,
     /// and disconnect the SSH transport.
     pub fn disconnect(&self) {
         let _ = self.cmd_tx.send(TerminalCommand::Disconnect);
+    }
+}
+
+/// Running handle for the optional remote resource monitor `exec` channel task.
+struct ResourceMonitorTask {
+    cancel_tx: Option<oneshot::Sender<()>>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl ResourceMonitorTask {
+    /// Spawns a background task that opens a dedicated SSH `exec` channel on `ssh_handle`
+    /// and streams parsed Linux `/proc` CPU/memory/swap snapshots to `evt_tx`.
+    ///
+    /// Failures opening or executing the channel degrade cleanly to
+    /// [`ResourceMonitorStatus::Unsupported`] without disturbing the interactive PTY.
+    fn spawn(
+        ssh_handle: Arc<tokio::sync::Mutex<Handle<FrostSshHandler>>>,
+        evt_tx: mpsc::UnboundedSender<TerminalEvent>,
+    ) -> Self {
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        let join = tokio::spawn(async move {
+            let _ = evt_tx.send(TerminalEvent::ResourceMonitorUpdated(
+                ResourceMonitorStatus::Connecting,
+            ));
+
+            // Acquire the session mutex only long enough to open the exec channel.
+            let open_res = tokio::select! {
+                _ = &mut cancel_rx => return,
+                res = tokio::time::timeout(Duration::from_secs(5), async {
+                    let guard = ssh_handle.lock().await;
+                    guard.channel_open_session().await
+                }) => res,
+            };
+
+            let mut monitor_channel = match open_res {
+                Ok(Ok(ch)) => ch,
+                _ => {
+                    let _ = evt_tx.send(TerminalEvent::ResourceMonitorUpdated(
+                        ResourceMonitorStatus::Unsupported,
+                    ));
+                    return;
+                }
+            };
+
+            let exec_res = tokio::select! {
+                _ = &mut cancel_rx => {
+                    let _ = monitor_channel.close().await;
+                    return;
+                }
+                res = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    monitor_channel.exec(true, REMOTE_RESOURCE_POLL_SCRIPT),
+                ) => res,
+            };
+
+            if !matches!(exec_res, Ok(Ok(()))) {
+                let _ = monitor_channel.close().await;
+                let _ = evt_tx.send(TerminalEvent::ResourceMonitorUpdated(
+                    ResourceMonitorStatus::Unsupported,
+                ));
+                return;
+            }
+
+            let mut parser = ResourceStreamParser::new();
+            let mut got_any_snapshot = false;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => {
+                        let _ = monitor_channel.eof().await;
+                        let _ = monitor_channel.close().await;
+                        return;
+                    }
+                    msg = monitor_channel.wait() => {
+                        match msg {
+                            Some(ChannelMsg::Data { data }) => {
+                                for item in parser.push_bytes(&data) {
+                                    match item {
+                                        ResourceParseOutput::Snapshot(snap) => {
+                                            got_any_snapshot = true;
+                                            let _ = evt_tx.send(
+                                                TerminalEvent::ResourceMonitorUpdated(
+                                                    ResourceMonitorStatus::Active(snap),
+                                                ),
+                                            );
+                                        }
+                                        ResourceParseOutput::Unsupported => {
+                                            let _ = monitor_channel.close().await;
+                                            let _ = evt_tx.send(
+                                                TerminalEvent::ResourceMonitorUpdated(
+                                                    ResourceMonitorStatus::Unsupported,
+                                                ),
+                                            );
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                                if !got_any_snapshot {
+                                    let _ = evt_tx.send(TerminalEvent::ResourceMonitorUpdated(
+                                        ResourceMonitorStatus::Unsupported,
+                                    ));
+                                }
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            cancel_tx: Some(cancel_tx),
+            join,
+        }
+    }
+
+    /// Gracefully signals the monitor task to close its SSH channel and awaits termination.
+    async fn stop(mut self) {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.join).await;
     }
 }
 
@@ -261,6 +402,10 @@ pub fn spawn_terminal_session(
             }
         }
 
+        // Optional background remote CPU/memory/swap monitor channel (toggled on/off by the UI
+        // so only the active terminal session polls when enabled).
+        let mut monitor_task: Option<ResourceMonitorTask> = None;
+
         // Main interactive I/O loop: multiplex user commands against remote PTY output.
         loop {
             tokio::select! {
@@ -273,6 +418,27 @@ pub fn spawn_terminal_session(
                         }
                         Some(TerminalCommand::Resize { cols, rows }) => {
                             let _ = channel.window_change(cols, rows, cols * 8, rows * 16).await;
+                        }
+                        Some(TerminalCommand::SetResourceMonitor(enabled)) => {
+                            if enabled {
+                                if monitor_task
+                                    .as_ref()
+                                    .is_none_or(|t| t.join.is_finished())
+                                {
+                                    monitor_task = Some(ResourceMonitorTask::spawn(
+                                        ssh_handle.clone(),
+                                        evt_tx.clone(),
+                                    ));
+                                }
+                            } else if let Some(task) = monitor_task.take() {
+                                // Stop asynchronously so the interactive PTY loop never blocks.
+                                tokio::spawn(async move {
+                                    task.stop().await;
+                                });
+                                let _ = evt_tx.send(TerminalEvent::ResourceMonitorUpdated(
+                                    ResourceMonitorStatus::Disabled,
+                                ));
+                            }
                         }
                         Some(TerminalCommand::Disconnect) | None => {
                             let _ = channel.eof().await;
@@ -301,7 +467,13 @@ pub fn spawn_terminal_session(
             }
         }
 
-        // Clean up attached port forwards before tearing down the shared SSH transport.
+        // Stop the remote resource monitor and attached port forwards before tearing down SSH.
+        if let Some(task) = monitor_task.take() {
+            task.stop().await;
+        }
+        let _ = evt_tx.send(TerminalEvent::ResourceMonitorUpdated(
+            ResourceMonitorStatus::Disabled,
+        ));
         for guard in attached_guards {
             guard.stop().await;
         }
