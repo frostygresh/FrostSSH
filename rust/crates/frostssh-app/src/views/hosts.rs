@@ -318,6 +318,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                             n => format!("•  {n} tunnels"),
                         };
 
+                        let mut btn_rects = [egui::Rect::NOTHING; 4];
                         let card_resp = Frame::NONE
                             .fill(t.card_bg)
                             .stroke(Stroke::new(1.0_f32, t.card_stroke))
@@ -374,22 +375,27 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                     // Right-aligned row actions (visually ordered: Terminal, SCP, Edit, Delete).
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                        if icon_button(ui, icons::DELETE, "Delete Host").clicked() {
+                                        let del_resp = icon_button(ui, icons::DELETE, "Delete Host");
+                                        btn_rects[0] = del_resp.rect;
+                                        if del_resp.clicked() {
                                             action_delete = Some((*h).clone());
                                         }
-                                        if icon_button(ui, icons::EDIT, "Edit Host").clicked() {
+                                        let edit_resp = icon_button(ui, icons::EDIT, "Edit Host");
+                                        btn_rects[1] = edit_resp.rect;
+                                        if edit_resp.clicked() {
                                             action_edit = Some((*h).clone());
                                         }
-                                        if standard_button(ui, Some(icons::TRANSFER), "SCP")
-                                            .on_hover_text("Open SCP File Transfer")
-                                            .clicked()
-                                        {
+                                        let scp_resp = standard_button(ui, Some(icons::TRANSFER), "SCP")
+                                            .on_hover_text("Open SCP File Transfer");
+                                        btn_rects[2] = scp_resp.rect;
+                                        if scp_resp.clicked() {
                                             action_scp = Some((*h).clone());
                                         }
-                                        if accent_button(ui, Some(icons::TERMINAL), "Terminal")
-                                            .on_hover_text("Open SSH Terminal")
-                                            .clicked()
-                                        {
+                                        let term_resp =
+                                            accent_button(ui, Some(icons::TERMINAL), "Terminal")
+                                                .on_hover_text("Open SSH Terminal");
+                                        btn_rects[3] = term_resp.rect;
+                                        if term_resp.clicked() {
                                             action_terminal = Some((*h).clone());
                                         }
                                     });
@@ -397,7 +403,12 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                             })
                             .response;
 
-                        if card_resp.interact(Sense::click()).double_clicked() {
+                        if action_terminal.is_none()
+                            && action_scp.is_none()
+                            && action_edit.is_none()
+                            && action_delete.is_none()
+                            && card_background_double_clicked(ui, card_resp.rect, &btn_rects)
+                        {
                             action_terminal = Some((*h).clone());
                         }
                         ui.add_space(6.0);
@@ -407,6 +418,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                 // --- Compact List View ---
                 HostsViewMode::Compact => {
                     for h in &filtered {
+                        let mut btn_rects = [egui::Rect::NOTHING; 4];
                         let card_resp = Frame::NONE
                             .fill(t.card_bg)
                             .stroke(Stroke::new(1.0_f32, t.card_stroke))
@@ -456,45 +468,46 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                                     // Right-aligned compact icon actions (Terminal, SCP, Edit, Delete).
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
-                                        if icon_button_sized(
+                                        let del_resp = icon_button_sized(
                                             ui,
                                             true,
                                             icons::DELETE,
                                             26.0,
                                             12.0,
                                             "Delete Host",
-                                        )
-                                        .clicked()
-                                        {
+                                        );
+                                        btn_rects[0] = del_resp.rect;
+                                        if del_resp.clicked() {
                                             action_delete = Some((*h).clone());
                                         }
-                                        if icon_button_sized(
+                                        let edit_resp = icon_button_sized(
                                             ui,
                                             true,
                                             icons::EDIT,
                                             26.0,
                                             12.0,
                                             "Edit Host",
-                                        )
-                                        .clicked()
-                                        {
+                                        );
+                                        btn_rects[1] = edit_resp.rect;
+                                        if edit_resp.clicked() {
                                             action_edit = Some((*h).clone());
                                         }
-                                        if icon_button_sized(
+                                        let scp_resp = icon_button_sized(
                                             ui,
                                             true,
                                             icons::TRANSFER,
                                             26.0,
                                             12.0,
                                             "Open SCP File Transfer",
-                                        )
-                                        .clicked()
-                                        {
+                                        );
+                                        btn_rects[2] = scp_resp.rect;
+                                        if scp_resp.clicked() {
                                             action_scp = Some((*h).clone());
                                         }
                                         // Accent mini Terminal button
                                         let (rect, resp) =
                                             ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                                        btn_rects[3] = rect;
                                         let bg = if resp.hovered() {
                                             t.accent_hover
                                         } else {
@@ -516,7 +529,12 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                             })
                             .response;
 
-                        if card_resp.interact(Sense::click()).double_clicked() {
+                        if action_terminal.is_none()
+                            && action_scp.is_none()
+                            && action_edit.is_none()
+                            && action_delete.is_none()
+                            && card_background_double_clicked(ui, card_resp.rect, &btn_rects)
+                        {
                             action_terminal = Some((*h).clone());
                         }
                         ui.add_space(4.0);
@@ -764,7 +782,13 @@ fn render_host_tile_with_rects(
         })
         .response;
 
-    if action.is_none() && card_resp.interact(Sense::click()).double_clicked() {
+    if action.is_none()
+        && card_background_double_clicked(
+            ui,
+            card_resp.rect,
+            &[terminal_rect, scp_rect, edit_rect, delete_rect],
+        )
+    {
         action = Some(TileAction::Terminal);
     }
 
@@ -779,6 +803,29 @@ fn render_host_tile_with_rects(
         edit_rect,
         delete_rect,
     )
+}
+
+/// Returns `true` when the user double-clicks inside `card_rect` without clicking any nested
+/// action button.
+///
+/// Checking pointer state directly avoids calling `card_resp.interact(Sense::click())` after
+/// `Frame::show`, which in `egui` registers a full-card hit-box *above* child buttons and steals
+/// single-clicks from Terminal, SCP, Edit, and Delete.
+fn card_background_double_clicked(
+    ui: &egui::Ui,
+    card_rect: egui::Rect,
+    button_rects: &[egui::Rect],
+) -> bool {
+    let Some(pos) = ui.input(|i| {
+        if i.pointer.button_double_clicked(egui::PointerButton::Primary) {
+            i.pointer.interact_pos()
+        } else {
+            None
+        }
+    }) else {
+        return false;
+    };
+    card_rect.contains(pos) && !button_rects.iter().any(|r| r.contains(pos))
 }
 
 #[cfg(test)]
@@ -922,6 +969,104 @@ mod tests {
                 "adjacent tiles should be separated by spacing: {:?} vs {:?}",
                 pair[0].card,
                 pair[1].card
+            );
+        }
+    }
+
+    #[test]
+    fn single_clicking_host_tile_buttons_triggers_each_action() {
+        let ctx = egui::Context::default();
+        configure_terminal_fonts(&ctx, "Cascadia Mono");
+        apply_app_theme(&ctx, "Dark");
+        let host = sample_host("pi-hole.frost.local", "pi-hole.frost.local");
+
+        let run_frame = |events: Vec<egui::Event>, time: f64| -> (Option<TileAction>, TileRects) {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(600.0, 400.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            raw.time = Some(time);
+
+            let mut action = None;
+            let mut rects = TileRects {
+                card: egui::Rect::NOTHING,
+                header: egui::Rect::NOTHING,
+                middle: egui::Rect::NOTHING,
+                actions: egui::Rect::NOTHING,
+                terminal_btn: egui::Rect::NOTHING,
+                scp_btn: egui::Rect::NOTHING,
+                edit_btn: egui::Rect::NOTHING,
+                delete_btn: egui::Rect::NOTHING,
+            };
+
+            let _ = ctx.run(raw, |ctx| {
+                let t = FluentTokens::from_dark_mode(true);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (act, card, header, middle, actions, terminal_btn, scp_btn, edit_btn, delete_btn) =
+                        render_host_tile_with_rects(ui, &t, &host, "Key: default", 286.0);
+                    action = act;
+                    rects = TileRects {
+                        card,
+                        header,
+                        middle,
+                        actions,
+                        terminal_btn,
+                        scp_btn,
+                        edit_btn,
+                        delete_btn,
+                    };
+                });
+            });
+
+            (action, rects)
+        };
+
+        // Initial layout pass to discover exact button rects.
+        let (_, rects) = run_frame(Vec::new(), 0.0);
+
+        let targets = [
+            (rects.terminal_btn.center(), TileAction::Terminal),
+            (rects.scp_btn.center(), TileAction::Scp),
+            (rects.edit_btn.center(), TileAction::Edit),
+            (rects.delete_btn.center(), TileAction::Delete),
+        ];
+
+        for (idx, (pos, expected)) in targets.into_iter().enumerate() {
+            let base_t = 1.0 + idx as f64;
+            // Hover, press, then release on the exact button center (a single click).
+            let _ = run_frame(vec![egui::Event::PointerMoved(pos)], base_t);
+            let _ = run_frame(
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                base_t + 0.05,
+            );
+            let (action, _) = run_frame(
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                base_t + 0.10,
+            );
+            assert_eq!(
+                action,
+                Some(expected),
+                "single-click on {expected:?} button at {pos:?} must fire"
             );
         }
     }
