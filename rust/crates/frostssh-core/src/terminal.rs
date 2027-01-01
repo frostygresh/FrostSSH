@@ -333,6 +333,12 @@ pub fn spawn_terminal_session(
             return;
         }
 
+        // Advertise 24-bit RGB capability when Truecolor is enabled in settings.
+        // Uses `want_reply = false` so OpenSSH servers without `AcceptEnv COLORTERM` ignore it silently.
+        if vault.get_settings().enable_truecolor {
+            let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
+        }
+
         if let Err(err) = channel
             .request_shell(true)
             .await

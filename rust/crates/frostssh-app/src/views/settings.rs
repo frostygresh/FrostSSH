@@ -3,8 +3,8 @@
 //! Organizes application preferences into three centered Fluent cards:
 //! 1. **Terminal Emulation & Appearance** — default `TERM`, color theme,
 //!    monospace font family (hot-reloaded live via `configure_terminal_fonts`),
-//!    font size, cursor style, scrollback depth, cursor blinking, and remote
-//!    resource monitor status bar toggle.
+//!    font size, cursor style, scrollback depth, cursor blinking, 24-bit Truecolor
+//!    (`COLORTERM=truecolor`) toggle, and remote resource monitor status bar toggle.
 //! 2. **Connections & App Preferences** — default SCP/SFTP transfer engine,
 //!    keep-alive interval, application theme (applied live via `apply_app_theme`),
 //!    default local SCP directory with native folder picker, SCP/SFTP rekey
@@ -198,25 +198,44 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 14.0;
-                        ui.allocate_ui(egui::vec2(half_w, 48.0), |ui| {
+                        ui.allocate_ui(egui::vec2(third_w, 48.0), |ui| {
                             labeled_field(ui, "Blinking Cursor", |ui| {
                                 if toggle_switch(ui, &mut settings.cursor_blink, "") {
                                     changed = true;
                                 }
                             });
                         });
-                        ui.allocate_ui(egui::vec2(half_w, 48.0), |ui| {
-                            labeled_field(ui, "Remote Resource Monitor Bar", |ui| {
+                        ui.allocate_ui(egui::vec2(third_w, 48.0), |ui| {
+                            labeled_field(ui, "24-bit Truecolor", |ui| {
+                                if toggle_switch(
+                                    ui,
+                                    &mut settings.enable_truecolor,
+                                    "COLORTERM",
+                                ) {
+                                    changed = true;
+                                }
+                            });
+                        });
+                        ui.allocate_ui(egui::vec2(third_w, 48.0), |ui| {
+                            labeled_field(ui, "Resource Monitor Bar", |ui| {
                                 if toggle_switch(
                                     ui,
                                     &mut settings.show_terminal_resource_monitor,
-                                    "CPU / Memory / Swap / Net",
+                                    "CPU/Mem/Net",
                                 ) {
                                     changed = true;
                                 }
                             });
                         });
                     });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "24-bit Truecolor renders exact RGB colors and sends COLORTERM=truecolor on new SSH sessions (for servers without AcceptEnv COLORTERM, choose TERM = xterm-direct).",
+                        )
+                        .size(11.5)
+                        .color(t.text_tertiary),
+                    );
                 });
 
                 ui.add_space(14.0);

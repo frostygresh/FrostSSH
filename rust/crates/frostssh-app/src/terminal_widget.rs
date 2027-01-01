@@ -735,6 +735,7 @@ impl TerminalEmulatorWidget {
     ///
     /// Pass `allow_input = false` while any blocking modal dialog is open so keystrokes
     /// are not captured and forwarded to the remote shell behind the modal.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -742,6 +743,7 @@ impl TerminalEmulatorWidget {
         font_size: f32,
         cursor_style: TerminalCursorStyle,
         cursor_blink: bool,
+        enable_truecolor: bool,
         allow_input: bool,
     ) -> TerminalWidgetOutput {
         let mut out = TerminalWidgetOutput::default();
@@ -1225,8 +1227,8 @@ impl TerminalEmulatorWidget {
                 let cell_rect =
                     Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w * width_cells, cell_h));
 
-                let mut fg = palette.resolve_color(cell.fgcolor(), true);
-                let mut bg = palette.resolve_color(cell.bgcolor(), false);
+                let mut fg = palette.resolve_color(cell.fgcolor(), true, enable_truecolor);
+                let mut bg = palette.resolve_color(cell.bgcolor(), false, enable_truecolor);
                 if cell.inverse() {
                     std::mem::swap(&mut fg, &mut bg);
                 }
@@ -2175,6 +2177,7 @@ mod tests {
                         14.0,
                         TerminalCursorStyle::Block,
                         false,
+                        true,
                         allow_input,
                     );
                 });
@@ -2264,6 +2267,7 @@ mod tests {
                         TerminalCursorStyle::Block,
                         false,
                         true,
+                        true,
                     );
                 });
             });
@@ -2323,5 +2327,31 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn truecolor_toggle_renders_exact_rgb_when_enabled_and_quantizes_when_disabled() {
+        let mut w = TerminalEmulatorWidget::new(80, 24, 500);
+        // Emit both ITU T.416 colon-delimited (`38:2::R:G:B`) and semicolon (`48;2;R;G;B`) RGB.
+        w.process_bytes(b"\x1b[38:2::201:73:142;48;2;18;22;28mX");
+
+        let cell = w.parser.screen().cell(0, 0).expect("cell (0,0)");
+        assert_eq!(cell.fgcolor(), vt100::Color::Rgb(201, 73, 142));
+        assert_eq!(cell.bgcolor(), vt100::Color::Rgb(18, 22, 28));
+
+        let palette = TerminalPalette::by_name("Frost Dark");
+        // Truecolor ON: exact 24-bit RGB passes through untouched.
+        assert_eq!(
+            palette.resolve_color(cell.fgcolor(), true, true),
+            Color32::from_rgb(201, 73, 142)
+        );
+        // Truecolor OFF: RGB quantizes cleanly onto the 256-color xterm cube / grayscale ramp.
+        let quantized_fg = palette.resolve_color(cell.fgcolor(), true, false);
+        assert_ne!(quantized_fg, Color32::from_rgb(201, 73, 142));
+        // Exact xterm cube color (215, 95, 135) maps losslessly.
+        assert_eq!(
+            palette.resolve_color(vt100::Color::Rgb(215, 95, 135), true, false),
+            Color32::from_rgb(215, 95, 135)
+        );
     }
 }

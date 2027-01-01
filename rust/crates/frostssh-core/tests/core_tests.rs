@@ -398,6 +398,7 @@ fn terminal_type_catalog_includes_common_terminal_types() {
         .collect();
     for expected in [
         "xterm-256color",
+        "xterm-direct",
         "xterm",
         "vt100",
         "vt220",
@@ -490,4 +491,5 @@ fn app_settings_defaults_transfer_tuning_when_absent_from_legacy_json() {
     assert_eq!(vault.settings.transfer_rekey_limit_gb, 4);
     assert!(vault.settings.prefer_aes_for_transfers);
     assert!(vault.settings.show_terminal_resource_monitor);
+    assert!(vault.settings.enable_truecolor);
 }

@@ -194,11 +194,18 @@ impl TerminalPalette {
         }
     }
 
-    /// Converts a `vt100::Color` cell attribute into a concrete `egui::Color32`.
+    /// Converts a `vt100::Color` cell attribute into a concrete `egui::Color32`, optionally
+    /// quantizing 24-bit RGB colors down to the nearest xterm-256 palette index when
+    /// `enable_truecolor` is `false`.
     ///
     /// When `color` is `vt100::Color::Default`, `is_fg` selects between
     /// [`Self::foreground`] and [`Self::background`].
-    pub fn resolve_color(&self, color: vt100::Color, is_fg: bool) -> Color32 {
+    pub fn resolve_color(
+        &self,
+        color: vt100::Color,
+        is_fg: bool,
+        enable_truecolor: bool,
+    ) -> Color32 {
         match color {
             vt100::Color::Default => {
                 if is_fg {
@@ -208,7 +215,13 @@ impl TerminalPalette {
                 }
             }
             vt100::Color::Idx(idx) => self.resolve_idx(idx),
-            vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+            vt100::Color::Rgb(r, g, b) => {
+                if enable_truecolor {
+                    Color32::from_rgb(r, g, b)
+                } else {
+                    self.resolve_idx(rgb_to_xterm256(r, g, b))
+                }
+            }
         }
     }
 
@@ -231,6 +244,42 @@ impl TerminalPalette {
             Color32::from_rgb(gray, gray, gray)
         }
     }
+}
+
+/// Maps a 24-bit RGB color to the closest index in the standard xterm-256 palette (`16..=255`)
+/// using Euclidean RGB distance across the 6×6×6 color cube (`16..=231`) and 24-step grayscale
+/// ramp (`232..=255`).
+pub fn rgb_to_xterm256(r: u8, g: u8, b: u8) -> u8 {
+    const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+
+    let mut best_idx = 16u8;
+    let mut best_dist = u32::MAX;
+
+    let mut consider = |idx: u8, cr: u8, cg: u8, cb: u8| {
+        let dr = i32::from(r) - i32::from(cr);
+        let dg = i32::from(g) - i32::from(cg);
+        let db = i32::from(b) - i32::from(cb);
+        let dist = (dr * dr + dg * dg + db * db) as u32;
+        if dist < best_dist {
+            best_dist = dist;
+            best_idx = idx;
+        }
+    };
+
+    for (ri, &cr) in CUBE.iter().enumerate() {
+        for (gi, &cg) in CUBE.iter().enumerate() {
+            for (bi, &cb) in CUBE.iter().enumerate() {
+                let idx = (16 + 36 * ri + 6 * gi + bi) as u8;
+                consider(idx, cr, cg, cb);
+            }
+        }
+    }
+    for i in 0u8..24 {
+        let gray = 8 + i * 10;
+        consider(232 + i, gray, gray, gray);
+    }
+
+    best_idx
 }
 
 /// Const helper for constructing an opaque `Color32` from RGB byte literals.

@@ -217,6 +217,9 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                             .color(t.text_primary),
                     );
                     badge_pill(ui, &tab.host.terminal_type, t.pill_bg, t.pill_fg, true);
+                    if settings.enable_truecolor {
+                        badge_pill(ui, "24-bit", t.pill_bg, t.accent_text, true);
+                    }
                     badge_pill(
                         ui,
                         &format!("{}×{}", tab.widget.cols(), tab.widget.rows()),
@@ -461,6 +464,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                 f32::from(effective_font),
                 settings.cursor_style,
                 settings.cursor_blink,
+                settings.enable_truecolor,
                 !has_modal,
             );
 

@@ -197,6 +197,11 @@ impl TerminalTypeCatalog {
             description: "Modern XTerm with 256-color & truecolor support",
         },
         TerminalTypeOption {
+            term_name: "xterm-direct",
+            display_name: "xterm-direct (24-bit Truecolor)",
+            description: "Native 24-bit RGB terminfo (works even without AcceptEnv COLORTERM)",
+        },
+        TerminalTypeOption {
             term_name: "xterm",
             display_name: "xterm",
             description: "Classic XTerm emulation (16 colors)",
@@ -623,6 +628,11 @@ pub struct AppSettings {
     /// live remote CPU, memory, and swap usage (for Linux `/proc`-capable hosts).
     #[serde(default = "default_true")]
     pub show_terminal_resource_monitor: bool,
+    /// When `true`, enables 24-bit RGB Truecolor rendering in the terminal and advertises
+    /// `COLORTERM=truecolor` to remote SSH sessions; when `false`, RGB colors are quantized to
+    /// the standard 256-color xterm palette.
+    #[serde(default = "default_true")]
+    pub enable_truecolor: bool,
 }
 
 impl AppSettings {
@@ -649,6 +659,7 @@ impl Default for AppSettings {
             transfer_rekey_limit_gb: default_transfer_rekey_limit_gb(),
             prefer_aes_for_transfers: true,
             show_terminal_resource_monitor: true,
+            enable_truecolor: true,
         }
     }
 }
