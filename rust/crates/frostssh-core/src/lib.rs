@@ -20,6 +20,8 @@
 //! - [`tunnel`]: Local (`-L`), remote (`-R`), and dynamic RFC 1928 SOCKS5 (`-D`) port forwarding.
 //! - [`scp_sftp`]: Dual-engine SFTP and pure-Rust SCP sink/source (`scp -t` / `scp -f`) transfers
 //!   with cooperative cancellation, background channel draining, and stall recovery.
+//! - [`resource_monitor`]: Lightweight `/proc` CPU, memory, swap, and load-average telemetry
+//!   streamed over a multiplexed SSH `exec` channel for the active terminal session.
 //! - [`ls_parser`]: POSIX `ls -la` output parsing, remote path helpers, and local directory resolution.
 
 /// OpenSSH key generation, passphrase encryption, and private key validation.
@@ -28,6 +30,8 @@ pub mod keygen;
 pub mod ls_parser;
 /// Serializable domain models matching the C# WinUI 3 PascalCase `vault.json` schema.
 pub mod models;
+/// Lightweight remote Linux CPU, memory, and swap telemetry sampler and parser.
+pub mod resource_monitor;
 /// Dual-engine SFTP and pure-Rust SCP file transfer and remote directory management.
 pub mod scp_sftp;
 /// Secret protection abstraction and Windows DPAPI implementation.
@@ -47,6 +51,10 @@ pub use ls_parser::{
     get_parent_remote_path, parse_remote_ls, resolve_default_local_directory,
 };
 pub use models::*;
+pub use resource_monitor::{
+    REMOTE_RESOURCE_POLL_SCRIPT, RemoteResourceSnapshot, ResourceMonitorStatus,
+    ResourceParseOutput, ResourceStreamParser,
+};
 pub use scp_sftp::{ScpTransferService, TransferCancelToken};
 pub use security::{DataProtector, WindowsDpapiProtector};
 pub use ssh_client::{

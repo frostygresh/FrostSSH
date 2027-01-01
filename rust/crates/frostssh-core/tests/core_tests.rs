@@ -481,12 +481,13 @@ fn build_client_config_applies_bulk_transfer_tuning_and_clamps_rekey_limits() {
     assert_eq!(bulk_high.limits.rekey_read_limit, 16usize << 30);
 }
 
-/// Verifies legacy C# WinUI 3 `vault.json` files without the new transfer-tuning keys deserialize
-/// cleanly with the 4 GiB / hardware-AES defaults.
+/// Verifies legacy C# WinUI 3 `vault.json` files without the new transfer-tuning and resource
+/// monitor keys deserialize cleanly with their expected defaults.
 #[test]
 fn app_settings_defaults_transfer_tuning_when_absent_from_legacy_json() {
     let legacy_json = r#"{"SchemaVersion":1,"Settings":{"FontSize":14}}"#;
     let vault: VaultData = serde_json::from_str(legacy_json).expect("deserialize legacy");
     assert_eq!(vault.settings.transfer_rekey_limit_gb, 4);
     assert!(vault.settings.prefer_aes_for_transfers);
+    assert!(vault.settings.show_terminal_resource_monitor);
 }

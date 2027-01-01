@@ -77,6 +77,8 @@ pub mod icons {
     pub const LIST: &str = "\u{E8FD}";
     /// Compact density view mode glyph (`U+E71D`).
     pub const COMPACT: &str = "\u{E71D}";
+    /// Activity / diagnostic chart glyph (`U+E9D9`).
+    pub const ACTIVITY: &str = "\u{E9D9}";
     /// Tile grid view mode glyph (`U+F0E2`).
     pub const TILES: &str = "\u{F0E2}";
     /// Search magnifying glass glyph (`U+E721`).

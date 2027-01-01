@@ -619,6 +619,10 @@ pub struct AppSettings {
     /// ahead of `chacha20-poly1305` for higher bulk throughput and OpenSSH's 4 GiB default server rekey limit.
     #[serde(default = "default_true")]
     pub prefer_aes_for_transfers: bool,
+    /// When `true`, displays a MobaXterm-style bottom status bar in the active SSH terminal reporting
+    /// live remote CPU, memory, and swap usage (for Linux `/proc`-capable hosts).
+    #[serde(default = "default_true")]
+    pub show_terminal_resource_monitor: bool,
 }
 
 impl AppSettings {
@@ -644,6 +648,7 @@ impl Default for AppSettings {
             hosts_view_mode: HostsViewMode::List,
             transfer_rekey_limit_gb: default_transfer_rekey_limit_gb(),
             prefer_aes_for_transfers: true,
+            show_terminal_resource_monitor: true,
         }
     }
 }

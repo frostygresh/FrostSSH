@@ -1,17 +1,22 @@
 //! Multi-tabbed SSH Terminal page view (`TerminalPage.xaml` and
 //! `SshTerminalControl.xaml` WinUI 3 counterparts).
 //!
-//! Renders three stacked bands:
+//! Renders four stacked bands:
 //! 1. A Fluent `TabView`-style tab strip with per-tab connection status dots,
 //!    close buttons, and a `+` quick-session launcher.
 //! 2. A compact session toolbar displaying live connection status, `TERM` type,
 //!    terminal dimensions (`cols×rows`), attached tunnel count, and quick actions
-//!    (Disconnect/Reconnect, font zoom, Clear, Ctrl+C, Copy, Paste, and SCP).
+//!    (Disconnect/Reconnect, font zoom, Clear, Ctrl+C, Copy, Paste, Stats toggle, and SCP).
 //! 3. The interactive VT100/ANSI terminal canvas, which handles keyboard input,
 //!    clipboard shortcuts, resize notifications, and per-tab font zoom overrides.
+//! 4. An optional MobaXterm-style bottom remote resource monitor status bar
+//!    reporting live CPU, memory, swap, network RX/TX, and load-average telemetry
+//!    for the active session.
 
-use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2};
-use frostssh_core::SessionConnectionState;
+use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, Vec2};
+use frostssh_core::{
+    RemoteResourceSnapshot, ResourceMonitorStatus, SessionConnectionState, format_file_size,
+};
 
 use crate::app::{FrostSshApp, copy_to_clipboard, paste_from_clipboard};
 use crate::modals::{ActiveModal, QuickSessionState};
@@ -183,6 +188,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
     let mut want_clear = false;
     let mut want_copy = false;
     let mut want_paste = false;
+    let mut want_toggle_monitor = false;
     let mut font_delta: i16 = 0;
 
     // --- Compact WinUI 3 SshTerminalControl Session Toolbar ---
@@ -311,6 +317,57 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                         {
                             want_open_scp = true;
                         }
+                        let mon_resp = {
+                            let fill = if settings.show_terminal_resource_monitor {
+                                t.attention_bg
+                            } else {
+                                t.subtle_bg
+                            };
+                            let fg = if settings.show_terminal_resource_monitor {
+                                t.accent_text
+                            } else {
+                                t.text_secondary
+                            };
+                            let stroke_color = if settings.show_terminal_resource_monitor {
+                                t.accent.linear_multiply(0.55)
+                            } else {
+                                t.card_stroke
+                            };
+                            let mut job = egui::text::LayoutJob::default();
+                            job.append(
+                                icons::ACTIVITY,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: icon_font(12.5),
+                                    color: fg,
+                                    ..Default::default()
+                                },
+                            );
+                            job.append(
+                                "  Stats",
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: egui::FontId::proportional(13.0),
+                                    color: fg,
+                                    ..Default::default()
+                                },
+                            );
+                            ui.add(
+                                egui::Button::new(job)
+                                    .fill(fill)
+                                    .stroke(Stroke::new(1.0_f32, stroke_color))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(Vec2::new(0.0, 28.0)),
+                            )
+                            .on_hover_text(if settings.show_terminal_resource_monitor {
+                                "Hide remote CPU / Memory / Swap / Network monitor bar"
+                            } else {
+                                "Show remote CPU / Memory / Swap / Network monitor bar"
+                            })
+                        };
+                        if mon_resp.clicked() {
+                            want_toggle_monitor = true;
+                        }
                     });
                 });
             });
@@ -360,11 +417,40 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
         }
     }
 
-    // --- Terminal Canvas ---
+    if want_toggle_monitor {
+        let next = !settings.show_terminal_resource_monitor;
+        let _ = app
+            .vault
+            .update_settings(|s| s.show_terminal_resource_monitor = next);
+    }
+
+    let show_monitor_bar = app.vault.get_settings().show_terminal_resource_monitor;
+
+    // --- Terminal Canvas & Optional Bottom Resource Monitor Bar ---
     let palette = TerminalPalette::by_name(&settings.terminal_theme);
     let tab = &mut app.terminal_tabs[active_idx];
     // Per-tab zoom override takes precedence over the global Settings font size.
     let effective_font = tab.font_size_override.unwrap_or(settings.font_size);
+
+    // Reserve the bottom bar first via `TopBottomPanel::bottom(...).show_inside(ui)` so the
+    // terminal canvas automatically adjusts its row count and never overlaps the status bar.
+    if show_monitor_bar {
+        let bar_state = tab.state;
+        let bar_status = tab.resource_monitor.clone();
+        let bar_endpoint = tab.host.endpoint_display();
+        egui::TopBottomPanel::bottom("terminal_resource_monitor_bar")
+            .resizable(false)
+            .exact_height(30.0)
+            .frame(
+                Frame::NONE
+                    .fill(t.card_bg)
+                    .stroke(Stroke::new(1.0_f32, t.card_stroke))
+                    .inner_margin(Margin::symmetric(14, 5)),
+            )
+            .show_inside(ui, |ui| {
+                render_resource_monitor_bar(ui, &t, bar_state, &bar_status, &bar_endpoint);
+            });
+    }
 
     Frame::NONE
         .inner_margin(Margin::same(8))
@@ -413,4 +499,333 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
                 tab.font_size_override = Some(next);
             }
         });
+}
+
+/// Renders the MobaXterm-style bottom status strip displaying live remote CPU, memory, swap,
+/// and load-average meters for the active terminal session.
+fn render_resource_monitor_bar(
+    ui: &mut egui::Ui,
+    t: &FluentTokens,
+    session_state: SessionConnectionState,
+    status: &ResourceMonitorStatus,
+    endpoint: &str,
+) {
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+
+        ui.label(icon_text(icons::ACTIVITY, 12.0, t.accent_text));
+
+        if session_state != SessionConnectionState::Connected {
+            let msg = match session_state {
+                SessionConnectionState::Connecting => "Resource monitor: connecting...",
+                SessionConnectionState::Error => "Resource monitor: session error",
+                SessionConnectionState::Disconnected => "Resource monitor: disconnected",
+                SessionConnectionState::Connected => unreachable!(),
+            };
+            ui.label(RichText::new(msg).size(11.5).color(t.text_tertiary));
+            return;
+        }
+
+        match status {
+            ResourceMonitorStatus::Active(snap) => {
+                render_active_snapshot(ui, t, snap, endpoint);
+            }
+            ResourceMonitorStatus::Unsupported => {
+                ui.label(
+                    RichText::new("Resource monitor unavailable on this host (requires Linux /proc)")
+                        .size(11.5)
+                        .color(t.text_tertiary),
+                );
+            }
+            ResourceMonitorStatus::Connecting | ResourceMonitorStatus::Disabled => {
+                ui.label(
+                    RichText::new("Sampling remote CPU, memory, swap, and network...")
+                        .size(11.5)
+                        .color(t.text_tertiary),
+                );
+            }
+        }
+    });
+}
+
+/// Renders individual CPU, Memory, Swap progress meters and optional load average inside the bar.
+fn render_active_snapshot(
+    ui: &mut egui::Ui,
+    t: &FluentTokens,
+    snap: &RemoteResourceSnapshot,
+    endpoint: &str,
+) {
+    let tooltip_text = format_monitor_tooltip(snap, endpoint);
+
+    // 1. CPU meter
+    let cpu_pct = snap.cpu_percent.unwrap_or(0.0);
+    let cpu_color = meter_color(cpu_pct, t.accent);
+    let cpu_text = match snap.cpu_percent {
+        Some(p) => format!("{p:4.1}%"),
+        None => " --.-%".to_string(),
+    };
+    render_metric_gauge(ui, t, "CPU", cpu_pct / 100.0, cpu_color, &cpu_text, 64.0, &tooltip_text);
+
+    render_bar_separator(ui, t);
+
+    // 2. Memory meter
+    let mem_pct = snap.mem_percent();
+    let mem_color = meter_color(mem_pct, STATUS_GREEN);
+    let mem_text = format!(
+        "{} / {} ({:.0}%)",
+        format_file_size(snap.mem_used_bytes),
+        format_file_size(snap.mem_total_bytes),
+        mem_pct
+    );
+    render_metric_gauge(ui, t, "MEM", mem_pct / 100.0, mem_color, &mem_text, 64.0, &tooltip_text);
+
+    render_bar_separator(ui, t);
+
+    // 3. Swap meter
+    if let Some(swap_pct) = snap.swap_percent() {
+        let swap_base = Color32::from_rgb(0xA7, 0x8B, 0xFA);
+        let swap_color = meter_color(swap_pct, swap_base);
+        let swap_text = format!(
+            "{} / {} ({:.0}%)",
+            format_file_size(snap.swap_used_bytes),
+            format_file_size(snap.swap_total_bytes),
+            swap_pct
+        );
+        render_metric_gauge(
+            ui,
+            t,
+            "SWAP",
+            swap_pct / 100.0,
+            swap_color,
+            &swap_text,
+            56.0,
+            &tooltip_text,
+        );
+    } else {
+        ui.label(RichText::new("SWAP").size(11.0).strong().color(t.text_secondary))
+            .on_hover_text(&tooltip_text);
+        ui.label(RichText::new("Off").monospace().size(11.5).color(t.text_tertiary))
+            .on_hover_text(&tooltip_text);
+    }
+
+    render_bar_separator(ui, t);
+
+    // 4. Network Inbound (RX) / Outbound (TX) throughput
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.label(RichText::new("NET").size(11.0).strong().color(t.text_secondary))
+            .on_hover_text(&tooltip_text);
+        let rx_text = match snap.net_rx_bytes_per_sec {
+            Some(bps) => format!("↓ {}", format_net_rate(bps)),
+            None => "↓ --".to_string(),
+        };
+        let tx_text = match snap.net_tx_bytes_per_sec {
+            Some(bps) => format!("↑ {}", format_net_rate(bps)),
+            None => "↑ --".to_string(),
+        };
+        ui.label(
+            RichText::new(rx_text)
+                .monospace()
+                .size(11.5)
+                .color(STATUS_GREEN),
+        )
+        .on_hover_text(&tooltip_text);
+        ui.label(
+            RichText::new(tx_text)
+                .monospace()
+                .size(11.5)
+                .color(t.accent_text),
+        )
+        .on_hover_text(&tooltip_text);
+    });
+
+    // 5. Right-aligned load averages when horizontal space permits
+    if let Some((m1, m5, m15)) = snap.load_average
+        && ui.available_width() >= 150.0
+    {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("Load {m1:.2} {m5:.2} {m15:.2}"))
+                    .monospace()
+                    .size(11.0)
+                    .color(t.text_secondary),
+            )
+            .on_hover_text(&tooltip_text);
+        });
+    }
+}
+
+/// Paints a single labeled meter (`LABEL [████░░░░] value`) with rounded Fluent styling.
+#[allow(clippy::too_many_arguments)]
+fn render_metric_gauge(
+    ui: &mut egui::Ui,
+    t: &FluentTokens,
+    label: &str,
+    fraction: f32,
+    fill_color: Color32,
+    value_text: &str,
+    bar_width: f32,
+    tooltip: &str,
+) {
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(RichText::new(label).size(11.0).strong().color(t.text_secondary))
+            .on_hover_text(tooltip);
+
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(bar_width, 9.0), Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, 3.0, t.subtle_bg);
+        let clamped = fraction.clamp(0.0, 1.0);
+        if clamped > 0.0 {
+            let fill_w = (rect.width() * clamped).max(2.0);
+            let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+            painter.rect_filled(fill_rect, 3.0, fill_color);
+        }
+        painter.rect_stroke(
+            rect,
+            3.0,
+            Stroke::new(0.75_f32, t.card_stroke),
+            egui::StrokeKind::Inside,
+        );
+        resp.on_hover_text(tooltip);
+
+        ui.label(
+            RichText::new(value_text)
+                .monospace()
+                .size(11.5)
+                .color(t.text_primary),
+        )
+        .on_hover_text(tooltip);
+    });
+}
+
+/// Draws a subtle vertical hairline divider between resource gauges.
+fn render_bar_separator(ui: &mut egui::Ui, t: &FluentTokens) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, t.divider);
+}
+
+/// Shifts a gauge's resting accent hue to warning amber at >=75% and critical red at >=90%.
+fn meter_color(percent: f32, normal_color: Color32) -> Color32 {
+    if percent >= 90.0 {
+        STATUS_RED
+    } else if percent >= 75.0 {
+        STATUS_ORANGE
+    } else {
+        normal_color
+    }
+}
+
+/// Formats a byte-per-second throughput rate concisely (e.g., `"0 B/s"`, `"14.2 KB/s"`, `"3.8 MB/s"`).
+fn format_net_rate(bytes_per_sec: u64) -> String {
+    format!("{}/s", format_file_size(bytes_per_sec))
+}
+
+/// Formats a detailed multi-line hover tooltip summarizing the current remote host snapshot.
+fn format_monitor_tooltip(snap: &RemoteResourceSnapshot, endpoint: &str) -> String {
+    let cpu_str = match snap.cpu_percent {
+        Some(p) => format!("{p:.1}%"),
+        None => "sampling...".to_string(),
+    };
+    let swap_str = if let Some(sp) = snap.swap_percent() {
+        format!(
+            "{} / {} ({sp:.1}%)",
+            format_file_size(snap.swap_used_bytes),
+            format_file_size(snap.swap_total_bytes)
+        )
+    } else {
+        "Not configured".to_string()
+    };
+    let net_str = match (snap.net_rx_bytes_per_sec, snap.net_tx_bytes_per_sec) {
+        (Some(rx), Some(tx)) => format!(
+            "In {}  |  Out {}",
+            format_net_rate(rx),
+            format_net_rate(tx)
+        ),
+        _ => "sampling...".to_string(),
+    };
+    let mut lines = vec![
+        format!("Remote Resource Monitor — {endpoint}"),
+        format!("CPU: {cpu_str}"),
+        format!(
+            "Memory: {} / {} ({:.1}%)",
+            format_file_size(snap.mem_used_bytes),
+            format_file_size(snap.mem_total_bytes),
+            snap.mem_percent()
+        ),
+        format!("Swap: {swap_str}"),
+        format!("Network: {net_str}"),
+    ];
+    if let Some((m1, m5, m15)) = snap.load_average {
+        lines.push(format!("Load Average (1m / 5m / 15m): {m1:.2} / {m5:.2} / {m15:.2}"));
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meter_color_shifts_at_warning_and_critical_thresholds() {
+        let base = Color32::from_rgb(0x4c, 0xc2, 0xff);
+        assert_eq!(meter_color(12.0, base), base);
+        assert_eq!(meter_color(74.9, base), base);
+        assert_eq!(meter_color(75.0, base), STATUS_ORANGE);
+        assert_eq!(meter_color(89.9, base), STATUS_ORANGE);
+        assert_eq!(meter_color(90.0, base), STATUS_RED);
+    }
+
+    #[test]
+    fn resource_monitor_bar_renders_all_states_without_panicking() {
+        let ctx = egui::Context::default();
+        crate::theme::configure_terminal_fonts(&ctx, "Cascadia Mono");
+        let t = FluentTokens::from_dark_mode(true);
+        let snap = RemoteResourceSnapshot {
+            cpu_percent: Some(34.5),
+            mem_used_bytes: 2 * 1024 * 1024 * 1024,
+            mem_total_bytes: 8 * 1024 * 1024 * 1024,
+            swap_used_bytes: 256 * 1024 * 1024,
+            swap_total_bytes: 2 * 1024 * 1024 * 1024,
+            net_rx_bytes_per_sec: Some(128 * 1024),
+            net_tx_bytes_per_sec: Some(32 * 1024),
+            load_average: Some((0.55, 0.41, 0.30)),
+        };
+
+        let tooltip = format_monitor_tooltip(&snap, "bfrost@pi-hole:22");
+        assert!(tooltip.contains("CPU: 34.5%"));
+        assert!(tooltip.contains("Memory:"));
+        assert!(tooltip.contains("Swap:"));
+        assert!(tooltip.contains("Network: In 128.0 KB/s  |  Out 32.0 KB/s"));
+        assert!(tooltip.contains("0.55 / 0.41 / 0.30"));
+
+        let states = [
+            (SessionConnectionState::Connected, ResourceMonitorStatus::Active(snap)),
+            (SessionConnectionState::Connected, ResourceMonitorStatus::Connecting),
+            (SessionConnectionState::Connected, ResourceMonitorStatus::Unsupported),
+            (SessionConnectionState::Disconnected, ResourceMonitorStatus::Disabled),
+        ];
+
+        for (conn_state, mon_status) in states {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(960.0, 600.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::TopBottomPanel::bottom("test_resource_bar")
+                        .exact_height(30.0)
+                        .show_inside(ui, |ui| {
+                            render_resource_monitor_bar(
+                                ui,
+                                &t,
+                                conn_state,
+                                &mon_status,
+                                "bfrost@pi-hole:22",
+                            );
+                        });
+                });
+            });
+        }
+    }
 }
