@@ -502,7 +502,12 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
 }
 
 /// Renders the MobaXterm-style bottom status strip displaying live remote CPU, memory, swap,
-/// and load-average meters for the active terminal session.
+/// network throughput, and load-average meters for the active terminal session.
+///
+/// All icons, proportional labels, monospace values, progress bars, and hairline dividers are
+/// painted onto the exact same horizontal midline (`bar_rect.center().y`) using each font's
+/// measured cap-height ink center so mixed font families (`Segoe UI`, `Cascadia Mono`, and
+/// `Segoe Fluent Icons`) align pixel-for-pixel without vertical baseline drift.
 fn render_resource_monitor_bar(
     ui: &mut egui::Ui,
     t: &FluentTokens,
@@ -510,63 +515,111 @@ fn render_resource_monitor_bar(
     status: &ResourceMonitorStatus,
     endpoint: &str,
 ) {
-    ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
+    let avail = ui.available_size();
+    let (bar_rect, bar_resp) =
+        ui.allocate_exact_size(Vec2::new(avail.x.max(120.0), avail.y.max(20.0)), Sense::hover());
+    let painter = ui.painter_at(bar_rect);
+    let cy = bar_rect.center().y;
+    let mut x = bar_rect.left();
 
-        ui.label(icon_text(icons::ACTIVITY, 12.0, t.accent_text));
+    // Paint the leading activity icon vertically centered on `cy`.
+    let icon_galley = painter.layout_no_wrap(
+        icons::ACTIVITY.to_owned(),
+        icon_font(12.5),
+        t.accent_text,
+    );
+    let icon_y = (cy - galley_ink_center_y(&icon_galley)).round();
+    painter.galley(egui::Pos2::new(x, icon_y), icon_galley.clone(), t.accent_text);
+    x += icon_galley.size().x + 10.0;
 
-        if session_state != SessionConnectionState::Connected {
-            let msg = match session_state {
-                SessionConnectionState::Connecting => "Resource monitor: connecting...",
-                SessionConnectionState::Error => "Resource monitor: session error",
-                SessionConnectionState::Disconnected => "Resource monitor: disconnected",
-                SessionConnectionState::Connected => unreachable!(),
-            };
-            ui.label(RichText::new(msg).size(11.5).color(t.text_tertiary));
-            return;
+    let status_font = egui::FontId::proportional(11.5);
+    let status_ref_y = font_cap_center_y(&painter, &status_font);
+
+    if session_state != SessionConnectionState::Connected {
+        let msg = match session_state {
+            SessionConnectionState::Connecting => "Resource monitor: connecting...",
+            SessionConnectionState::Error => "Resource monitor: session error",
+            SessionConnectionState::Disconnected => "Resource monitor: disconnected",
+            SessionConnectionState::Connected => unreachable!(),
+        };
+        paint_centered_text(&painter, x, cy, status_ref_y, msg, status_font, t.text_tertiary);
+        return;
+    }
+
+    match status {
+        ResourceMonitorStatus::Active(snap) => {
+            let tooltip_text = format_monitor_tooltip(snap, endpoint);
+            render_active_snapshot(&painter, bar_rect, x, cy, t, snap);
+            bar_resp.on_hover_text(tooltip_text);
         }
-
-        match status {
-            ResourceMonitorStatus::Active(snap) => {
-                render_active_snapshot(ui, t, snap, endpoint);
-            }
-            ResourceMonitorStatus::Unsupported => {
-                ui.label(
-                    RichText::new("Resource monitor unavailable on this host (requires Linux /proc)")
-                        .size(11.5)
-                        .color(t.text_tertiary),
-                );
-            }
-            ResourceMonitorStatus::Connecting | ResourceMonitorStatus::Disabled => {
-                ui.label(
-                    RichText::new("Sampling remote CPU, memory, swap, and network...")
-                        .size(11.5)
-                        .color(t.text_tertiary),
-                );
-            }
+        ResourceMonitorStatus::Unsupported => {
+            paint_centered_text(
+                &painter,
+                x,
+                cy,
+                status_ref_y,
+                "Resource monitor unavailable on this host (requires Linux /proc)",
+                status_font,
+                t.text_tertiary,
+            );
         }
-    });
+        ResourceMonitorStatus::Connecting | ResourceMonitorStatus::Disabled => {
+            paint_centered_text(
+                &painter,
+                x,
+                cy,
+                status_ref_y,
+                "Sampling remote CPU, memory, swap, and network...",
+                status_font,
+                t.text_tertiary,
+            );
+        }
+    }
 }
 
-/// Renders individual CPU, Memory, Swap progress meters and optional load average inside the bar.
+/// Renders CPU, Memory, Swap, Network RX/TX, and right-aligned Load Average on a single shared
+/// horizontal midline (`cy`) inside `bar_rect`.
 fn render_active_snapshot(
-    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    bar_rect: Rect,
+    mut x: f32,
+    cy: f32,
     t: &FluentTokens,
     snap: &RemoteResourceSnapshot,
-    endpoint: &str,
 ) {
-    let tooltip_text = format_monitor_tooltip(snap, endpoint);
+    let label_font = egui::FontId::proportional(11.0);
+    let value_font = egui::FontId::monospace(11.5);
+    let load_font = egui::FontId::monospace(11.0);
 
-    // 1. CPU meter
+    let label_ref_y = font_cap_center_y(painter, &label_font);
+    let value_ref_y = font_cap_center_y(painter, &value_font);
+    let load_ref_y = font_cap_center_y(painter, &load_font);
+
+    // 1. CPU meter (fixed minimum value width prevents horizontal jitter between 0.0% and 100.0%)
     let cpu_pct = snap.cpu_percent.unwrap_or(0.0);
     let cpu_color = meter_color(cpu_pct, t.accent);
     let cpu_text = match snap.cpu_percent {
-        Some(p) => format!("{p:4.1}%"),
-        None => " --.-%".to_string(),
+        Some(p) => format!("{p:.1}%"),
+        None => "--.-%".to_string(),
     };
-    render_metric_gauge(ui, t, "CPU", cpu_pct / 100.0, cpu_color, &cpu_text, 64.0, &tooltip_text);
+    x = paint_metric_gauge(
+        painter,
+        x,
+        cy,
+        t,
+        "CPU",
+        &label_font,
+        label_ref_y,
+        cpu_pct / 100.0,
+        cpu_color,
+        64.0,
+        &cpu_text,
+        &value_font,
+        value_ref_y,
+        42.0,
+    );
 
-    render_bar_separator(ui, t);
+    x = paint_bar_separator(painter, x, cy, t);
 
     // 2. Memory meter
     let mem_pct = snap.mem_percent();
@@ -577,9 +630,24 @@ fn render_active_snapshot(
         format_file_size(snap.mem_total_bytes),
         mem_pct
     );
-    render_metric_gauge(ui, t, "MEM", mem_pct / 100.0, mem_color, &mem_text, 64.0, &tooltip_text);
+    x = paint_metric_gauge(
+        painter,
+        x,
+        cy,
+        t,
+        "MEM",
+        &label_font,
+        label_ref_y,
+        mem_pct / 100.0,
+        mem_color,
+        64.0,
+        &mem_text,
+        &value_font,
+        value_ref_y,
+        0.0,
+    );
 
-    render_bar_separator(ui, t);
+    x = paint_bar_separator(painter, x, cy, t);
 
     // 3. Swap meter
     if let Some(swap_pct) = snap.swap_percent() {
@@ -591,118 +659,154 @@ fn render_active_snapshot(
             format_file_size(snap.swap_total_bytes),
             swap_pct
         );
-        render_metric_gauge(
-            ui,
+        x = paint_metric_gauge(
+            painter,
+            x,
+            cy,
             t,
             "SWAP",
+            &label_font,
+            label_ref_y,
             swap_pct / 100.0,
             swap_color,
-            &swap_text,
             56.0,
-            &tooltip_text,
+            &swap_text,
+            &value_font,
+            value_ref_y,
+            0.0,
         );
     } else {
-        ui.label(RichText::new("SWAP").size(11.0).strong().color(t.text_secondary))
-            .on_hover_text(&tooltip_text);
-        ui.label(RichText::new("Off").monospace().size(11.5).color(t.text_tertiary))
-            .on_hover_text(&tooltip_text);
+        x += paint_centered_text(painter, x, cy, label_ref_y, "SWAP", label_font.clone(), t.text_secondary)
+            + 6.0;
+        x += paint_centered_text(painter, x, cy, value_ref_y, "Off", value_font.clone(), t.text_tertiary);
     }
 
-    render_bar_separator(ui, t);
+    x = paint_bar_separator(painter, x, cy, t);
 
     // 4. Network Inbound (RX) / Outbound (TX) throughput
-    ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing.x = 5.0;
-        ui.label(RichText::new("NET").size(11.0).strong().color(t.text_secondary))
-            .on_hover_text(&tooltip_text);
-        let rx_text = match snap.net_rx_bytes_per_sec {
-            Some(bps) => format!("↓ {}", format_net_rate(bps)),
-            None => "↓ --".to_string(),
-        };
-        let tx_text = match snap.net_tx_bytes_per_sec {
-            Some(bps) => format!("↑ {}", format_net_rate(bps)),
-            None => "↑ --".to_string(),
-        };
-        ui.label(
-            RichText::new(rx_text)
-                .monospace()
-                .size(11.5)
-                .color(STATUS_GREEN),
-        )
-        .on_hover_text(&tooltip_text);
-        ui.label(
-            RichText::new(tx_text)
-                .monospace()
-                .size(11.5)
-                .color(t.accent_text),
-        )
-        .on_hover_text(&tooltip_text);
-    });
+    x += paint_centered_text(painter, x, cy, label_ref_y, "NET", label_font, t.text_secondary) + 7.0;
+    let rx_text = match snap.net_rx_bytes_per_sec {
+        Some(bps) => format!("↓ {}", format_net_rate(bps)),
+        None => "↓ --".to_string(),
+    };
+    let tx_text = match snap.net_tx_bytes_per_sec {
+        Some(bps) => format!("↑ {}", format_net_rate(bps)),
+        None => "↑ --".to_string(),
+    };
+    x += paint_centered_text(painter, x, cy, value_ref_y, &rx_text, value_font.clone(), STATUS_GREEN)
+        + 10.0;
+    x += paint_centered_text(painter, x, cy, value_ref_y, &tx_text, value_font, t.accent_text);
 
-    // 5. Right-aligned load averages when horizontal space permits
-    if let Some((m1, m5, m15)) = snap.load_average
-        && ui.available_width() >= 150.0
-    {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(format!("Load {m1:.2} {m5:.2} {m15:.2}"))
-                    .monospace()
-                    .size(11.0)
-                    .color(t.text_secondary),
-            )
-            .on_hover_text(&tooltip_text);
-        });
+    // 5. Right-aligned load averages when horizontal space permits without colliding with NET
+    if let Some((m1, m5, m15)) = snap.load_average {
+        let load_text = format!("Load {m1:.2} {m5:.2} {m15:.2}");
+        let load_galley = painter.layout_no_wrap(load_text, load_font, t.text_secondary);
+        let load_x = bar_rect.right() - load_galley.size().x;
+        if load_x >= x + 16.0 {
+            let load_y = (cy - load_ref_y).round();
+            painter.galley(egui::Pos2::new(load_x, load_y), load_galley, t.text_secondary);
+        }
     }
 }
 
-/// Paints a single labeled meter (`LABEL [████░░░░] value`) with rounded Fluent styling.
-#[allow(clippy::too_many_arguments)]
-fn render_metric_gauge(
-    ui: &mut egui::Ui,
-    t: &FluentTokens,
-    label: &str,
-    fraction: f32,
-    fill_color: Color32,
-    value_text: &str,
-    bar_width: f32,
-    tooltip: &str,
-) {
-    ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(RichText::new(label).size(11.0).strong().color(t.text_secondary))
-            .on_hover_text(tooltip);
-
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(bar_width, 9.0), Sense::hover());
-        let painter = ui.painter();
-        painter.rect_filled(rect, 3.0, t.subtle_bg);
-        let clamped = fraction.clamp(0.0, 1.0);
-        if clamped > 0.0 {
-            let fill_w = (rect.width() * clamped).max(2.0);
-            let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
-            painter.rect_filled(fill_rect, 3.0, fill_color);
-        }
-        painter.rect_stroke(
-            rect,
-            3.0,
-            Stroke::new(0.75_f32, t.card_stroke),
-            egui::StrokeKind::Inside,
-        );
-        resp.on_hover_text(tooltip);
-
-        ui.label(
-            RichText::new(value_text)
-                .monospace()
-                .size(11.5)
-                .color(t.text_primary),
-        )
-        .on_hover_text(tooltip);
-    });
+/// Computes the vertical ink center of uppercase `"0M"` for `font_id` so every string rendered
+/// in that font shares an identical visual baseline aligned to `cy`.
+fn font_cap_center_y(painter: &egui::Painter, font_id: &egui::FontId) -> f32 {
+    let g = painter.layout_no_wrap("0M".to_owned(), font_id.clone(), Color32::TRANSPARENT);
+    galley_ink_center_y(&g)
 }
 
-/// Draws a subtle vertical hairline divider between resource gauges.
-fn render_bar_separator(ui: &mut egui::Ui, t: &FluentTokens) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, t.divider);
+/// Returns the vertical center of `galley`'s painted glyph ink, falling back to `galley.rect`.
+fn galley_ink_center_y(galley: &egui::Galley) -> f32 {
+    if galley.mesh_bounds.is_positive() {
+        galley.mesh_bounds.center().y
+    } else {
+        galley.rect.center().y
+    }
+}
+
+/// Paints `text` left-aligned at `x` with its visual cap-height centered on `cy`, returning its width.
+fn paint_centered_text(
+    painter: &egui::Painter,
+    x: f32,
+    cy: f32,
+    cap_center_y: f32,
+    text: &str,
+    font_id: egui::FontId,
+    color: Color32,
+) -> f32 {
+    let galley = painter.layout_no_wrap(text.to_owned(), font_id, color);
+    let width = galley.size().x;
+    let y = (cy - cap_center_y).round();
+    painter.galley(egui::Pos2::new(x, y), galley, color);
+    width
+}
+
+/// Paints a single labeled meter (`LABEL [████░░░░] value`) centered on `cy`, returning the next `x`.
+#[allow(clippy::too_many_arguments)]
+fn paint_metric_gauge(
+    painter: &egui::Painter,
+    mut x: f32,
+    cy: f32,
+    t: &FluentTokens,
+    label: &str,
+    label_font: &egui::FontId,
+    label_ref_y: f32,
+    fraction: f32,
+    fill_color: Color32,
+    bar_width: f32,
+    value_text: &str,
+    value_font: &egui::FontId,
+    value_ref_y: f32,
+    min_value_width: f32,
+) -> f32 {
+    x += paint_centered_text(
+        painter,
+        x,
+        cy,
+        label_ref_y,
+        label,
+        label_font.clone(),
+        t.text_secondary,
+    ) + 6.0;
+
+    let bar_rect = Rect::from_center_size(
+        egui::Pos2::new(x + bar_width * 0.5, cy),
+        Vec2::new(bar_width, 8.0),
+    );
+    painter.rect_filled(bar_rect, 3.0, t.subtle_bg);
+    let clamped = fraction.clamp(0.0, 1.0);
+    if clamped > 0.0 {
+        let fill_w = (bar_rect.width() * clamped).max(2.0);
+        let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height()));
+        painter.rect_filled(fill_rect, 3.0, fill_color);
+    }
+    painter.rect_stroke(
+        bar_rect,
+        3.0,
+        Stroke::new(0.75_f32, t.card_stroke),
+        egui::StrokeKind::Inside,
+    );
+    x += bar_width + 7.0;
+
+    let val_w = paint_centered_text(
+        painter,
+        x,
+        cy,
+        value_ref_y,
+        value_text,
+        value_font.clone(),
+        t.text_primary,
+    );
+    x + val_w.max(min_value_width)
+}
+
+/// Paints a subtle vertical hairline divider centered on `cy` with balanced horizontal padding.
+fn paint_bar_separator(painter: &egui::Painter, x: f32, cy: f32, t: &FluentTokens) -> f32 {
+    let sep_x = (x + 11.0).round();
+    let sep_rect = Rect::from_center_size(egui::Pos2::new(sep_x, cy), Vec2::new(1.0, 12.0));
+    painter.rect_filled(sep_rect, 0.0, t.divider);
+    sep_x + 12.0
 }
 
 /// Shifts a gauge's resting accent hue to warning amber at >=75% and critical red at >=90%.
