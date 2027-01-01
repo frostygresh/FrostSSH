@@ -751,15 +751,27 @@ impl TerminalEmulatorWidget {
         let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
 
         let font_id = FontId::monospace(font_size);
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
         let (cell_w, cell_h) = ui.fonts(|f| {
-            let w = f.glyph_width(&font_id, 'M').max(font_size * 0.5);
-            let h = f.row_height(&font_id).max(font_size * 1.1);
+            let raw_w = f.glyph_width(&font_id, 'M').max(font_size * 0.5);
+            let raw_h = f.row_height(&font_id).max(font_size * 1.1);
+            // Snap cell dimensions to exact physical pixels so every column and row has identical
+            // pixel width/height (eliminates Moiré banding in Braille graphs and meter bars).
+            let w = (raw_w * ppp).round().max(2.0) / ppp;
+            let h = (raw_h * ppp).round().max(4.0) / ppp;
             (w, h)
         });
 
         let pad_x = 8.0;
         let pad_y = 6.0;
-        let inner = rect.shrink2(Vec2::new(pad_x, pad_y));
+        let raw_inner = rect.shrink2(Vec2::new(pad_x, pad_y));
+        let inner = Rect::from_min_max(
+            Pos2::new(
+                (raw_inner.left() * ppp).round() / ppp,
+                (raw_inner.top() * ppp).round() / ppp,
+            ),
+            raw_inner.max,
+        );
 
         let new_cols = ((inner.width() / cell_w).floor() as u16).max(20);
         let new_rows = ((inner.height() / cell_h).floor() as u16).max(5);
@@ -1236,9 +1248,9 @@ impl TerminalEmulatorWidget {
                     };
 
                     // Render Braille patterns, Block elements, and Box-drawing chars
-                    // as crisp edge-to-edge vector primitives so btop/htop/tmux look razor sharp.
+                    // as crisp pixel-snapped vector primitives so btop/htop/tmux look razor sharp.
                     let drawn_custom = single_char
-                        .is_some_and(|ch| paint_special_glyph(&painter, cell_rect, ch, fg));
+                        .is_some_and(|ch| paint_special_glyph(&painter, cell_rect, ch, fg, ppp));
 
                     if !drawn_custom {
                         painter.text(
@@ -1330,17 +1342,27 @@ impl TerminalEmulatorWidget {
 }
 
 /// Custom vector renderer for Braille (`U+2800..=U+28FF`), Block Elements (`U+2580..=U+259F`),
-/// and common Box Drawing (`U+2500..=U+257F`) characters so TUI apps like `btop`, `htop`,
-/// and `tmux` render pixel-aligned with zero missing glyphs or cell-boundary gaps.
+/// meter squares (`■`), and Box Drawing (`U+2500..=U+257F`) characters so TUI apps like `btop`,
+/// `htop`, `iftop`, and `tmux` render pixel-aligned with zero missing glyphs, Moiré banding,
+/// or cell-boundary gaps.
 ///
+/// All coordinates are snapped to physical pixels using `ppp` (`pixels_per_point`).
 /// Returns `true` if `ch` was painted via vector primitives, or `false` to fall back to
 /// regular monospace font rendering.
-fn paint_special_glyph(painter: &egui::Painter, rect: Rect, ch: char, fg: Color32) -> bool {
+fn paint_special_glyph(
+    painter: &egui::Painter,
+    rect: Rect,
+    ch: char,
+    fg: Color32,
+    ppp: f32,
+) -> bool {
     let cp = ch as u32;
+    let ppp = ppp.max(1.0);
+    let snap = |v: f32| (v * ppp).round() / ppp;
 
     // 1. Unicode Braille Patterns (U+2800..=U+28FF): 2x4 dot matrix
-    // Each cell is subdivided evenly into 2 columns x 4 rows; each active bit paints a
-    // centered 68%-scale rounded dot inside its subcell for high-resolution `btop` graphs.
+    // Compute dot geometry in physical pixels with a uniform 1-physical-pixel gutter (~78-82%
+    // fill) so dense `btop` CPU/memory/network graphs render smoothly with zero Moiré banding.
     if (0x2800..=0x28FF).contains(&cp) {
         let bits = (cp - 0x2800) as u8;
         if bits == 0 {
@@ -1361,81 +1383,98 @@ fn paint_special_glyph(painter: &egui::Painter, rect: Rect, ch: char, fg: Color3
             (6, 0, 3),
             (7, 1, 3),
         ];
-        let col_w = rect.width() / 2.0;
-        let row_h = rect.height() / 4.0;
-        let dot_w = (col_w * 0.68).max(1.5);
-        let dot_h = (row_h * 0.68).max(1.5);
-        let pad_x = (col_w - dot_w) * 0.5;
-        let pad_y = (row_h - dot_h) * 0.5;
 
+        let left_px = (rect.left() * ppp).round();
+        let top_px = (rect.top() * ppp).round();
+        let w_px = (rect.width() * ppp).round().max(2.0);
+        let h_px = (rect.height() * ppp).round().max(4.0);
+        let gap_px = (0.85 * ppp).round().max(1.0);
+
+        // Partition the cell's exact physical pixel width/height into 2x4 edge-aligned sub-cells
+        // so every inter-dot gutter is strictly `gap_px` both within a cell and across cell boundaries.
         for (bit, cx, cy) in DOT_MAP {
             if (bits & (1 << bit)) != 0 {
-                let x = rect.left() + cx as f32 * col_w + pad_x;
-                let y = rect.top() + cy as f32 * row_h + pad_y;
-                painter.rect_filled(
-                    Rect::from_min_size(Pos2::new(x, y), Vec2::new(dot_w, dot_h)),
-                    0.5,
-                    fg,
+                let x0_px = left_px + (cx as f32 * w_px / 2.0).round();
+                let x1_px = left_px + ((cx + 1) as f32 * w_px / 2.0).round();
+                let y0_px = top_px + (cy as f32 * h_px / 4.0).round();
+                let y1_px = top_px + ((cy + 1) as f32 * h_px / 4.0).round();
+                let dot_w_px = (x1_px - x0_px - gap_px).max(1.0);
+                let dot_h_px = (y1_px - y0_px - gap_px).max(1.0);
+                // Only apply subtle corner rounding when dots are large enough not to blur.
+                let dot_rounding = if dot_w_px >= 5.0 && dot_h_px >= 5.0 {
+                    0.75 / ppp
+                } else {
+                    0.0
+                };
+                let dot_rect = Rect::from_min_size(
+                    Pos2::new(x0_px / ppp, y0_px / ppp),
+                    Vec2::new(dot_w_px / ppp, dot_h_px / ppp),
                 );
+                painter.rect_filled(dot_rect, dot_rounding, fg);
             }
         }
         return true;
     }
 
     // 2. Unicode Block Elements (U+2580..=U+259F)
-    // Painted flush to cell bounds so stacked bar charts, meters, and progress bars join
-    // seamlessly without sub-pixel gaps between adjacent rows or columns.
+    // Painted flush to pixel-snapped cell bounds so stacked bar charts, meters, and progress bars
+    // join seamlessly without sub-pixel gaps between adjacent rows or columns.
     if (0x2580..=0x259F).contains(&cp) {
         let fill = |r: Rect, color: Color32| {
             painter.rect_filled(r, 0.0, color);
         };
+        let mid_x = snap(rect.center().x);
+        let mid_y = snap(rect.center().y);
         match ch {
             '▀' => fill(
-                Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.center().y)),
+                Rect::from_min_max(rect.min, Pos2::new(rect.right(), mid_y)),
                 fg,
             ),
             '▄' => fill(
-                Rect::from_min_max(Pos2::new(rect.left(), rect.center().y), rect.max),
+                Rect::from_min_max(Pos2::new(rect.left(), mid_y), rect.max),
                 fg,
             ),
             '█' => fill(rect, fg),
             '▌' => fill(
-                Rect::from_min_max(rect.min, Pos2::new(rect.center().x, rect.bottom())),
+                Rect::from_min_max(rect.min, Pos2::new(mid_x, rect.bottom())),
                 fg,
             ),
             '▐' => fill(
-                Rect::from_min_max(Pos2::new(rect.center().x, rect.top()), rect.max),
+                Rect::from_min_max(Pos2::new(mid_x, rect.top()), rect.max),
                 fg,
             ),
             '▁'..='▇' => {
                 // Lower fractional blocks: U+2581 (1/8) through U+2587 (7/8) anchored to bottom.
                 let eighths = (cp - 0x2580) as f32;
-                let h = rect.height() * (eighths / 8.0);
+                let top_y = snap(rect.bottom() - rect.height() * (eighths / 8.0));
                 fill(
-                    Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - h), rect.max),
+                    Rect::from_min_max(Pos2::new(rect.left(), top_y), rect.max),
                     fg,
                 );
             }
             '▉'..='▏' => {
                 // Left fractional blocks: U+2589 (7/8) down to U+258F (1/8) anchored to left.
                 let eighths = (0x2590 - cp) as f32;
-                let w = rect.width() * (eighths / 8.0);
+                let right_x = snap(rect.left() + rect.width() * (eighths / 8.0));
                 fill(
-                    Rect::from_min_max(rect.min, Pos2::new(rect.left() + w, rect.bottom())),
+                    Rect::from_min_max(rect.min, Pos2::new(right_x, rect.bottom())),
                     fg,
                 );
             }
             '░' => fill(rect, fg.linear_multiply(0.25)),
             '▒' => fill(rect, fg.linear_multiply(0.5)),
             '▓' => fill(rect, fg.linear_multiply(0.75)),
-            '▔' => fill(
-                Rect::from_min_size(rect.min, Vec2::new(rect.width(), (rect.height() / 8.0).max(1.0))),
-                fg,
-            ),
-            '▕' => {
-                let w = (rect.width() / 8.0).max(1.0);
+            '▔' => {
+                let bot_y = snap(rect.top() + (rect.height() / 8.0).max(1.0 / ppp));
                 fill(
-                    Rect::from_min_max(Pos2::new(rect.right() - w, rect.top()), rect.max),
+                    Rect::from_min_max(rect.min, Pos2::new(rect.right(), bot_y)),
+                    fg,
+                );
+            }
+            '▕' => {
+                let left_x = snap(rect.right() - (rect.width() / 8.0).max(1.0 / ppp));
+                fill(
+                    Rect::from_min_max(Pos2::new(left_x, rect.top()), rect.max),
                     fg,
                 );
             }
@@ -1444,83 +1483,183 @@ fn paint_special_glyph(painter: &egui::Painter, rect: Rect, ch: char, fg: Color3
         return true;
     }
 
-    // 2b. Black square meter block used by btop (U+25A0)
+    // 2b. Black square meter block used by `btop` (U+25A0) for CPU and disk bar meters.
+    // Pixel-snapped so every block across a meter row has identical width and uniform spacing.
     if ch == '■' {
-        let inset = rect.shrink2(Vec2::new(rect.width() * 0.12, rect.height() * 0.2));
-        painter.rect_filled(inset, 0.0, fg);
+        let pad_x = (1.0 * ppp).round().max(1.0) / ppp;
+        let pad_y = (rect.height() * 0.22 * ppp).round().max(2.0) / ppp;
+        let x0 = snap(rect.left() + pad_x);
+        let x1 = snap(rect.right() - pad_x).max(x0 + 1.0 / ppp);
+        let y0 = snap(rect.top() + pad_y);
+        let y1 = snap(rect.bottom() - pad_y).max(y0 + 1.0 / ppp);
+        painter.rect_filled(Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)), 0.75, fg);
         return true;
     }
 
-    // 3. Common Box Drawing lines & corners (U+2500..=U+257F)
-    // Segments meet at exact cell edges (`left`, `right`, `top`, `bottom`) and `center`
-    // so horizontal/vertical borders and T-junctions connect continuously across cells.
+    // 3. Box Drawing lines, solid 90° joins, and smooth rounded corners (U+2500..=U+257F)
+    // Straight segments are painted as exact pixel-aligned rectangles so 1px borders are
+    // razor-sharp with solid corner pixels; rounded corners (`╭ ╮ ╰ ╯`) use smooth arcs.
     if (0x2500..=0x257F).contains(&cp) {
-        let cx = rect.center().x;
-        let cy = rect.center().y;
-        let thin = Stroke::new(1.0_f32, fg);
-        let thick = Stroke::new(2.0_f32, fg);
+        let thin_px = (1.0 * ppp).round().max(1.0);
+        let thick_px = (2.0 * ppp).round().max(2.0);
+        let thin = thin_px / ppp;
+        let thick = thick_px / ppp;
 
-        let seg = |a: Pos2, b: Pos2, s: Stroke| {
-            painter.line_segment([a, b], s);
+        let cx_min = ((rect.center().x * ppp - thin_px * 0.5).floor()) / ppp;
+        let cx_max = cx_min + thin;
+        let cy_min = ((rect.center().y * ppp - thin_px * 0.5).floor()) / ppp;
+        let cy_max = cy_min + thin;
+        let cx = (cx_min + cx_max) * 0.5;
+        let cy = (cy_min + cy_max) * 0.5;
+
+        let h_bar = |x0: f32, x1: f32, w: f32| {
+            let y0 = ((rect.center().y * ppp - w * ppp * 0.5).floor()) / ppp;
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y0 + w)),
+                0.0,
+                fg,
+            );
         };
-        let left = Pos2::new(rect.left(), cy);
-        let right = Pos2::new(rect.right(), cy);
-        let top = Pos2::new(cx, rect.top());
-        let bottom = Pos2::new(cx, rect.bottom());
-        let center = Pos2::new(cx, cy);
+        let v_bar = |y0: f32, y1: f32, w: f32| {
+            let x0 = ((rect.center().x * ppp - w * ppp * 0.5).floor()) / ppp;
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x0 + w, y1)),
+                0.0,
+                fg,
+            );
+        };
+
+        // Paints a smooth quarter-circle rounded corner joining straight cell-edge stubs cleanly.
+        let rounded_corner = |from_p: Pos2, to_p: Pos2, arc_center: Pos2, r: f32, a0: f32, a1: f32| {
+            const STEPS: usize = 6;
+            let mut pts = Vec::with_capacity(STEPS + 3);
+            pts.push(from_p);
+            for i in 0..=STEPS {
+                let t = i as f32 / STEPS as f32;
+                let a = a0 + (a1 - a0) * t;
+                pts.push(Pos2::new(
+                    arc_center.x + r * a.cos(),
+                    arc_center.y + r * a.sin(),
+                ));
+            }
+            pts.push(to_p);
+            painter.add(egui::Shape::line(pts, Stroke::new(thin, fg)));
+        };
+
+        let r = (rect.right() - cx)
+            .min(cx - rect.left())
+            .min(rect.bottom() - cy)
+            .min(cy - rect.top())
+            .max(1.0 / ppp);
+        let pi = std::f32::consts::PI;
+        let frac_pi_2 = std::f32::consts::FRAC_PI_2;
 
         match ch {
-            '─' => seg(left, right, thin),
-            '━' => seg(left, right, thick),
-            '│' => seg(top, bottom, thin),
-            '┃' => seg(top, bottom, thick),
-            '┌' | '╭' => {
-                seg(center, right, thin);
-                seg(center, bottom, thin);
+            '─' => h_bar(rect.left(), rect.right(), thin),
+            '━' => h_bar(rect.left(), rect.right(), thick),
+            '│' => v_bar(rect.top(), rect.bottom(), thin),
+            '┃' => v_bar(rect.top(), rect.bottom(), thick),
+            '┌' => {
+                h_bar(cx_min, rect.right(), thin);
+                v_bar(cy_min, rect.bottom(), thin);
             }
-            '┐' | '╮' => {
-                seg(left, center, thin);
-                seg(center, bottom, thin);
+            '┐' => {
+                h_bar(rect.left(), cx_max, thin);
+                v_bar(cy_min, rect.bottom(), thin);
             }
-            '└' | '╰' => {
-                seg(center, top, thin);
-                seg(center, right, thin);
+            '└' => {
+                h_bar(cx_min, rect.right(), thin);
+                v_bar(rect.top(), cy_max, thin);
             }
-            '┘' | '╯' => {
-                seg(center, top, thin);
-                seg(left, center, thin);
+            '┘' => {
+                h_bar(rect.left(), cx_max, thin);
+                v_bar(rect.top(), cy_max, thin);
             }
+            '╭' => rounded_corner(
+                Pos2::new(cx, rect.bottom()),
+                Pos2::new(rect.right(), cy),
+                Pos2::new(cx + r, cy + r),
+                r,
+                pi,
+                pi + frac_pi_2,
+            ),
+            '╮' => rounded_corner(
+                Pos2::new(rect.left(), cy),
+                Pos2::new(cx, rect.bottom()),
+                Pos2::new(cx - r, cy + r),
+                r,
+                pi + frac_pi_2,
+                2.0 * pi,
+            ),
+            '╰' => rounded_corner(
+                Pos2::new(cx, rect.top()),
+                Pos2::new(rect.right(), cy),
+                Pos2::new(cx + r, cy - r),
+                r,
+                pi,
+                frac_pi_2,
+            ),
+            '╯' => rounded_corner(
+                Pos2::new(rect.left(), cy),
+                Pos2::new(cx, rect.top()),
+                Pos2::new(cx - r, cy - r),
+                r,
+                frac_pi_2,
+                0.0,
+            ),
             '├' => {
-                seg(top, bottom, thin);
-                seg(center, right, thin);
+                v_bar(rect.top(), rect.bottom(), thin);
+                h_bar(cx_min, rect.right(), thin);
             }
             '┤' => {
-                seg(top, bottom, thin);
-                seg(left, center, thin);
+                v_bar(rect.top(), rect.bottom(), thin);
+                h_bar(rect.left(), cx_max, thin);
             }
             '┬' => {
-                seg(left, right, thin);
-                seg(center, bottom, thin);
+                h_bar(rect.left(), rect.right(), thin);
+                v_bar(cy_min, rect.bottom(), thin);
             }
             '┴' => {
-                seg(left, right, thin);
-                seg(center, top, thin);
+                h_bar(rect.left(), rect.right(), thin);
+                v_bar(rect.top(), cy_max, thin);
             }
             '┼' => {
-                seg(left, right, thin);
-                seg(top, bottom, thin);
+                h_bar(rect.left(), rect.right(), thin);
+                v_bar(rect.top(), rect.bottom(), thin);
             }
-            '╴' => seg(left, center, thin),
-            '╵' => seg(top, center, thin),
-            '╶' => seg(center, right, thin),
-            '╷' => seg(center, bottom, thin),
+            '╴' => h_bar(rect.left(), cx_max, thin),
+            '╵' => v_bar(rect.top(), cy_max, thin),
+            '╶' => h_bar(cx_min, rect.right(), thin),
+            '╷' => v_bar(cy_min, rect.bottom(), thin),
+            '╸' => h_bar(rect.left(), cx_max, thick),
+            '╹' => v_bar(rect.top(), cy_max, thick),
+            '╺' => h_bar(cx_min, rect.right(), thick),
+            '╻' => v_bar(cy_min, rect.bottom(), thick),
             '═' => {
-                seg(Pos2::new(rect.left(), cy - 1.5), Pos2::new(rect.right(), cy - 1.5), thin);
-                seg(Pos2::new(rect.left(), cy + 1.5), Pos2::new(rect.right(), cy + 1.5), thin);
+                let d = (1.5 * ppp).round().max(1.5) / ppp;
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(rect.left(), cy_min - d), Pos2::new(rect.right(), cy_max - d)),
+                    0.0,
+                    fg,
+                );
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(rect.left(), cy_min + d), Pos2::new(rect.right(), cy_max + d)),
+                    0.0,
+                    fg,
+                );
             }
             '║' => {
-                seg(Pos2::new(cx - 1.5, rect.top()), Pos2::new(cx - 1.5, rect.bottom()), thin);
-                seg(Pos2::new(cx + 1.5, rect.top()), Pos2::new(cx + 1.5, rect.bottom()), thin);
+                let d = (1.5 * ppp).round().max(1.5) / ppp;
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(cx_min - d, rect.top()), Pos2::new(cx_max - d, rect.bottom())),
+                    0.0,
+                    fg,
+                );
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(cx_min + d, rect.top()), Pos2::new(cx_max + d, rect.bottom())),
+                    0.0,
+                    fg,
+                );
             }
             _ => return false,
         }
@@ -2157,5 +2296,32 @@ mod tests {
         // Plain Ctrl+X (emitted by egui-winit as Event::Cut with CTRL) sends 0x18 (^X).
         let out = run_frame(&mut widget, Modifiers::CTRL, vec![Event::Cut]);
         assert_eq!(out.input_bytes, vec![0x18]);
+    }
+
+    #[test]
+    fn special_glyph_renderer_handles_braille_blocks_meters_and_rounded_corners() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let painter = ui.painter();
+                let cell = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(8.0, 16.0));
+                for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+                    for ch in [
+                        '⠀', '⣀', '⣿', '▁', '▄', '█', '■', '─', '│', '┌', '┐', '└', '┘', '╭', '╮',
+                        '╰', '╯', '┼', '═', '║',
+                    ] {
+                        assert!(
+                            paint_special_glyph(painter, cell, ch, Color32::WHITE, ppp),
+                            "expected custom vector glyph for {ch:?} at ppp={ppp}"
+                        );
+                    }
+                    assert!(!paint_special_glyph(painter, cell, 'A', Color32::WHITE, ppp));
+                }
+            });
+        });
     }
 }
