@@ -124,7 +124,7 @@ cargo test --manifest-path rust\Cargo.toml
 #### Build Windows MSI Installer & Portable ZIP (`x64`, `arm64`, or `all`)
 ```powershell
 dotnet tool restore
-.\Installer\build-rust-installer.ps1 -Version 1.0.9 -Arch all
+.\Installer\build-rust-installer.ps1 -Version 1.0.10 -Arch all
 ```
 
 ---
