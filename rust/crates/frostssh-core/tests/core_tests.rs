@@ -490,5 +490,6 @@ fn app_settings_defaults_transfer_tuning_when_absent_from_legacy_json() {
     assert_eq!(vault.settings.transfer_rekey_limit_gb, 4);
     assert!(vault.settings.prefer_aes_for_transfers);
     assert!(vault.settings.show_terminal_resource_monitor);
+    assert_eq!(vault.settings.resource_monitor_font_size, 13);
     assert!(vault.settings.enable_truecolor);
 }

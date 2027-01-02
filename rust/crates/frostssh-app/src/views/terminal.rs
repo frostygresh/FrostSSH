@@ -15,7 +15,8 @@
 
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, Vec2};
 use frostssh_core::{
-    RemoteResourceSnapshot, ResourceMonitorStatus, SessionConnectionState, format_file_size,
+    AppSettings, RemoteResourceSnapshot, ResourceMonitorStatus, SessionConnectionState,
+    format_file_size,
 };
 
 use crate::app::{FrostSshApp, copy_to_clipboard, paste_from_clipboard};
@@ -441,17 +442,29 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
         let bar_state = tab.state;
         let bar_status = tab.resource_monitor.clone();
         let bar_endpoint = tab.host.endpoint_display();
+        let bar_font_size = f32::from(settings.resource_monitor_font_size.clamp(
+            AppSettings::MIN_RESOURCE_MONITOR_FONT_SIZE,
+            AppSettings::MAX_RESOURCE_MONITOR_FONT_SIZE,
+        ));
+        let bar_height = resource_monitor_bar_height(bar_font_size);
         egui::TopBottomPanel::bottom("terminal_resource_monitor_bar")
             .resizable(false)
-            .exact_height(30.0)
+            .exact_height(bar_height)
             .frame(
                 Frame::NONE
                     .fill(t.card_bg)
                     .stroke(Stroke::new(1.0_f32, t.card_stroke))
-                    .inner_margin(Margin::symmetric(14, 5)),
+                    .inner_margin(Margin::symmetric(14, 6)),
             )
             .show_inside(ui, |ui| {
-                render_resource_monitor_bar(ui, &t, bar_state, &bar_status, &bar_endpoint);
+                render_resource_monitor_bar(
+                    ui,
+                    &t,
+                    bar_state,
+                    &bar_status,
+                    &bar_endpoint,
+                    bar_font_size,
+                );
             });
     }
 
@@ -505,23 +518,38 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui) {
         });
 }
 
+/// Computes the outer panel height (in logical pixels) for the bottom resource monitor status
+/// bar from its configured base font size (`font_size`).
+fn resource_monitor_bar_height(font_size: f32) -> f32 {
+    (font_size * 1.45 + 15.0).round().max(28.0)
+}
+
 /// Renders the MobaXterm-style bottom status strip displaying live remote CPU, memory, swap,
 /// network throughput, and load-average meters for the active terminal session.
 ///
-/// All icons, proportional labels, monospace values, progress bars, and hairline dividers are
-/// painted onto the exact same horizontal midline (`bar_rect.center().y`) using each font's
-/// measured cap-height ink center so mixed font families (`Segoe UI`, `Cascadia Mono`, and
-/// `Segoe Fluent Icons`) align pixel-for-pixel without vertical baseline drift.
+/// All icons, proportional labels, monospace values, progress bars, and hairline dividers scale
+/// proportionally with `font_size` and are painted onto the exact same horizontal midline
+/// (`bar_rect.center().y`) using each font's measured cap-height ink center so mixed font
+/// families (`Segoe UI`, `Cascadia Mono`, and `Segoe Fluent Icons`) align pixel-for-pixel
+/// without vertical baseline drift.
 fn render_resource_monitor_bar(
     ui: &mut egui::Ui,
     t: &FluentTokens,
     session_state: SessionConnectionState,
     status: &ResourceMonitorStatus,
     endpoint: &str,
+    font_size: f32,
 ) {
+    let base = font_size.clamp(
+        f32::from(AppSettings::MIN_RESOURCE_MONITOR_FONT_SIZE),
+        f32::from(AppSettings::MAX_RESOURCE_MONITOR_FONT_SIZE),
+    );
+    let min_inner_h = (resource_monitor_bar_height(base) - 12.0).max(16.0);
     let avail = ui.available_size();
-    let (bar_rect, bar_resp) =
-        ui.allocate_exact_size(Vec2::new(avail.x.max(120.0), avail.y.max(20.0)), Sense::hover());
+    let (bar_rect, bar_resp) = ui.allocate_exact_size(
+        Vec2::new(avail.x.max(120.0), avail.y.max(min_inner_h)),
+        Sense::hover(),
+    );
     let painter = ui.painter_at(bar_rect);
     let cy = bar_rect.center().y;
     let mut x = bar_rect.left();
@@ -529,14 +557,14 @@ fn render_resource_monitor_bar(
     // Paint the leading activity icon vertically centered on `cy`.
     let icon_galley = painter.layout_no_wrap(
         icons::ACTIVITY.to_owned(),
-        icon_font(12.5),
+        icon_font(base + 1.5),
         t.accent_text,
     );
     let icon_y = (cy - galley_ink_center_y(&icon_galley)).round();
     painter.galley(egui::Pos2::new(x, icon_y), icon_galley.clone(), t.accent_text);
     x += icon_galley.size().x + 10.0;
 
-    let status_font = egui::FontId::proportional(11.5);
+    let status_font = egui::FontId::proportional(base);
     let status_ref_y = font_cap_center_y(&painter, &status_font);
 
     if session_state != SessionConnectionState::Connected {
@@ -553,7 +581,7 @@ fn render_resource_monitor_bar(
     match status {
         ResourceMonitorStatus::Active(snap) => {
             let tooltip_text = format_monitor_tooltip(snap, endpoint);
-            render_active_snapshot(&painter, bar_rect, x, cy, t, snap);
+            render_active_snapshot(&painter, bar_rect, x, cy, t, snap, base);
             bar_resp.on_hover_text(tooltip_text);
         }
         ResourceMonitorStatus::Unsupported => {
@@ -582,7 +610,7 @@ fn render_resource_monitor_bar(
 }
 
 /// Renders CPU, Memory, Swap, Network RX/TX, and right-aligned Load Average on a single shared
-/// horizontal midline (`cy`) inside `bar_rect`.
+/// horizontal midline (`cy`) inside `bar_rect`, scaled to `font_size`.
 fn render_active_snapshot(
     painter: &egui::Painter,
     bar_rect: Rect,
@@ -590,10 +618,19 @@ fn render_active_snapshot(
     cy: f32,
     t: &FluentTokens,
     snap: &RemoteResourceSnapshot,
+    font_size: f32,
 ) {
-    let label_font = egui::FontId::proportional(11.0);
-    let value_font = egui::FontId::monospace(11.5);
-    let load_font = egui::FontId::monospace(11.0);
+    let label_size = (font_size - 0.5).max(9.5);
+    let label_font = egui::FontId::proportional(label_size);
+    let value_font = egui::FontId::monospace(font_size);
+    let load_font = egui::FontId::monospace(label_size);
+
+    let gauge_height = (font_size * 0.68).round().clamp(7.0, 14.0);
+    let sep_height = (font_size * 1.1).round().clamp(11.0, 22.0);
+    let cpu_bar_w = (font_size * 5.2).round();
+    let mem_bar_w = (font_size * 4.9).round();
+    let swap_bar_w = (font_size * 4.3).round();
+    let cpu_min_val_w = (font_size * 3.7).round();
 
     let label_ref_y = font_cap_center_y(painter, &label_font);
     let value_ref_y = font_cap_center_y(painter, &value_font);
@@ -616,14 +653,15 @@ fn render_active_snapshot(
         label_ref_y,
         cpu_pct / 100.0,
         cpu_color,
-        64.0,
+        cpu_bar_w,
+        gauge_height,
         &cpu_text,
         &value_font,
         value_ref_y,
-        42.0,
+        cpu_min_val_w,
     );
 
-    x = paint_bar_separator(painter, x, cy, t);
+    x = paint_bar_separator(painter, x, cy, sep_height, t);
 
     // 2. Memory meter
     let mem_pct = snap.mem_percent();
@@ -644,14 +682,15 @@ fn render_active_snapshot(
         label_ref_y,
         mem_pct / 100.0,
         mem_color,
-        64.0,
+        mem_bar_w,
+        gauge_height,
         &mem_text,
         &value_font,
         value_ref_y,
         0.0,
     );
 
-    x = paint_bar_separator(painter, x, cy, t);
+    x = paint_bar_separator(painter, x, cy, sep_height, t);
 
     // 3. Swap meter
     if let Some(swap_pct) = snap.swap_percent() {
@@ -673,7 +712,8 @@ fn render_active_snapshot(
             label_ref_y,
             swap_pct / 100.0,
             swap_color,
-            56.0,
+            swap_bar_w,
+            gauge_height,
             &swap_text,
             &value_font,
             value_ref_y,
@@ -685,7 +725,7 @@ fn render_active_snapshot(
         x += paint_centered_text(painter, x, cy, value_ref_y, "Off", value_font.clone(), t.text_tertiary);
     }
 
-    x = paint_bar_separator(painter, x, cy, t);
+    x = paint_bar_separator(painter, x, cy, sep_height, t);
 
     // 4. Network Inbound (RX) / Outbound (TX) throughput
     x += paint_centered_text(painter, x, cy, label_ref_y, "NET", label_font, t.text_secondary) + 7.0;
@@ -759,6 +799,7 @@ fn paint_metric_gauge(
     fraction: f32,
     fill_color: Color32,
     bar_width: f32,
+    bar_height: f32,
     value_text: &str,
     value_font: &egui::FontId,
     value_ref_y: f32,
@@ -776,7 +817,7 @@ fn paint_metric_gauge(
 
     let bar_rect = Rect::from_center_size(
         egui::Pos2::new(x + bar_width * 0.5, cy),
-        Vec2::new(bar_width, 8.0),
+        Vec2::new(bar_width, bar_height),
     );
     painter.rect_filled(bar_rect, 3.0, t.subtle_bg);
     let clamped = fraction.clamp(0.0, 1.0);
@@ -806,9 +847,16 @@ fn paint_metric_gauge(
 }
 
 /// Paints a subtle vertical hairline divider centered on `cy` with balanced horizontal padding.
-fn paint_bar_separator(painter: &egui::Painter, x: f32, cy: f32, t: &FluentTokens) -> f32 {
+fn paint_bar_separator(
+    painter: &egui::Painter,
+    x: f32,
+    cy: f32,
+    sep_height: f32,
+    t: &FluentTokens,
+) -> f32 {
     let sep_x = (x + 11.0).round();
-    let sep_rect = Rect::from_center_size(egui::Pos2::new(sep_x, cy), Vec2::new(1.0, 12.0));
+    let sep_rect =
+        Rect::from_center_size(egui::Pos2::new(sep_x, cy), Vec2::new(1.0, sep_height));
     painter.rect_filled(sep_rect, 0.0, t.divider);
     sep_x + 12.0
 }
@@ -915,25 +963,30 @@ mod tests {
         ];
 
         for (conn_state, mon_status) in states {
-            let raw = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(960.0, 600.0))),
-                ..Default::default()
-            };
-            let _ = ctx.run(raw, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    egui::TopBottomPanel::bottom("test_resource_bar")
-                        .exact_height(30.0)
-                        .show_inside(ui, |ui| {
-                            render_resource_monitor_bar(
-                                ui,
-                                &t,
-                                conn_state,
-                                &mon_status,
-                                "bfrost@pi-hole:22",
-                            );
-                        });
+            for font_size in [10.0_f32, 13.0, 20.0] {
+                let bar_height = resource_monitor_bar_height(font_size);
+                assert!(bar_height >= 28.0);
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(960.0, 600.0))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::TopBottomPanel::bottom("test_resource_bar")
+                            .exact_height(bar_height)
+                            .show_inside(ui, |ui| {
+                                render_resource_monitor_bar(
+                                    ui,
+                                    &t,
+                                    conn_state,
+                                    &mon_status,
+                                    "bfrost@pi-hole:22",
+                                    font_size,
+                                );
+                            });
+                    });
                 });
-            });
+            }
         }
     }
 }

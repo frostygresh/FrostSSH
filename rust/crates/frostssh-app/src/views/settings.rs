@@ -4,7 +4,8 @@
 //! 1. **Terminal Emulation & Appearance** — default `TERM`, color theme,
 //!    monospace font family (hot-reloaded live via `configure_terminal_fonts`),
 //!    font size, cursor style, scrollback depth, cursor blinking, 24-bit Truecolor
-//!    (`COLORTERM=truecolor`) toggle, and remote resource monitor status bar toggle.
+//!    (`COLORTERM=truecolor`) toggle, remote resource monitor status bar toggle,
+//!    and status bar font size.
 //! 2. **Connections & App Preferences** — default SCP/SFTP transfer engine,
 //!    keep-alive interval, application theme (applied live via `apply_app_theme`),
 //!    default local SCP directory with native folder picker, SCP/SFTP rekey
@@ -198,14 +199,14 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 14.0;
-                        ui.allocate_ui(egui::vec2(third_w, 48.0), |ui| {
+                        ui.allocate_ui(egui::vec2(half_w, 48.0), |ui| {
                             labeled_field(ui, "Blinking Cursor", |ui| {
                                 if toggle_switch(ui, &mut settings.cursor_blink, "") {
                                     changed = true;
                                 }
                             });
                         });
-                        ui.allocate_ui(egui::vec2(third_w, 48.0), |ui| {
+                        ui.allocate_ui(egui::vec2(half_w, 48.0), |ui| {
                             labeled_field(ui, "24-bit Truecolor", |ui| {
                                 if toggle_switch(
                                     ui,
@@ -216,7 +217,12 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 }
                             });
                         });
-                        ui.allocate_ui(egui::vec2(third_w, 48.0), |ui| {
+                    });
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        ui.allocate_ui(egui::vec2(half_w, 48.0), |ui| {
                             labeled_field(ui, "Resource Monitor Bar", |ui| {
                                 if toggle_switch(
                                     ui,
@@ -225,6 +231,27 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 ) {
                                     changed = true;
                                 }
+                            });
+                        });
+                        ui.allocate_ui(egui::vec2(half_w, 48.0), |ui| {
+                            ui.add_enabled_ui(settings.show_terminal_resource_monitor, |ui| {
+                                labeled_field(ui, "Status Bar Font Size (px)", |ui| {
+                                    if ui
+                                        .add_sized(
+                                            [half_w, 28.0],
+                                            egui::DragValue::new(
+                                                &mut settings.resource_monitor_font_size,
+                                            )
+                                            .range(
+                                                AppSettings::MIN_RESOURCE_MONITOR_FONT_SIZE
+                                                    ..=AppSettings::MAX_RESOURCE_MONITOR_FONT_SIZE,
+                                            ),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                });
                             });
                         });
                     });

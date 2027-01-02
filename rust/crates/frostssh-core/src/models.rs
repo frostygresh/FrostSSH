@@ -309,6 +309,10 @@ fn default_font_size() -> u16 {
     14
 }
 
+fn default_resource_monitor_font_size() -> u16 {
+    13
+}
+
 fn default_scrollback() -> usize {
     5000
 }
@@ -623,6 +627,9 @@ pub struct AppSettings {
     /// live remote CPU, memory, and swap usage (for Linux `/proc`-capable hosts).
     #[serde(default = "default_true")]
     pub show_terminal_resource_monitor: bool,
+    /// Font size in logical pixels for the terminal resource monitor status bar (`10..=20`, default `13`).
+    #[serde(default = "default_resource_monitor_font_size")]
+    pub resource_monitor_font_size: u16,
     /// When `true`, enables 24-bit RGB Truecolor rendering in the terminal and advertises
     /// `COLORTERM=truecolor` to remote SSH sessions; when `false`, RGB colors are quantized to
     /// the standard 256-color xterm palette.
@@ -633,6 +640,10 @@ pub struct AppSettings {
 impl AppSettings {
     /// Curated SSH rekey threshold presets (in GiB) offered in the Settings UI for file transfers.
     pub const TRANSFER_REKEY_LIMIT_OPTIONS_GB: &'static [u32] = &[1, 2, 4, 8, 16];
+    /// Minimum supported font size (in logical pixels) for the terminal resource monitor status bar.
+    pub const MIN_RESOURCE_MONITOR_FONT_SIZE: u16 = 10;
+    /// Maximum supported font size (in logical pixels) for the terminal resource monitor status bar.
+    pub const MAX_RESOURCE_MONITOR_FONT_SIZE: u16 = 20;
 }
 
 impl Default for AppSettings {
@@ -654,6 +665,7 @@ impl Default for AppSettings {
             transfer_rekey_limit_gb: default_transfer_rekey_limit_gb(),
             prefer_aes_for_transfers: true,
             show_terminal_resource_monitor: true,
+            resource_monitor_font_size: default_resource_monitor_font_size(),
             enable_truecolor: true,
         }
     }
