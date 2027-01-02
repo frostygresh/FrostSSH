@@ -41,7 +41,7 @@ use crate::modals::{
     show_host_key_prompt, term_selector_ui,
 };
 use crate::terminal_widget::TerminalEmulatorWidget;
-use crate::theme::{FluentTokens, apply_app_theme, configure_terminal_fonts};
+use crate::theme::{FluentTokens, TerminalPalette, apply_app_theme, configure_terminal_fonts};
 use crate::ui_kit::{icons, nav_item};
 use crate::views;
 
@@ -1328,6 +1328,8 @@ impl FrostSshApp {
         }
 
         // Poll terminal session events
+        let active_palette =
+            TerminalPalette::by_name(&self.vault.get_settings().terminal_theme);
         let mut any_terminal_active = false;
         for tab in &mut self.terminal_tabs {
             if tab.state == SessionConnectionState::Connected
@@ -1339,6 +1341,10 @@ impl FrostSshApp {
                 while let Ok(ev) = rx.try_recv() {
                     match ev {
                         TerminalEvent::Output(bytes) => {
+                            tab.widget.set_palette_colors(
+                                active_palette.foreground,
+                                active_palette.background,
+                            );
                             let replies = tab.widget.process_bytes(&bytes);
                             if !replies.is_empty()
                                 && let Some(ref handle) = tab.handle

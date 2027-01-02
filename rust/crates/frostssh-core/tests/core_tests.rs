@@ -398,7 +398,6 @@ fn terminal_type_catalog_includes_common_terminal_types() {
         .collect();
     for expected in [
         "xterm-256color",
-        "xterm-direct",
         "xterm",
         "vt100",
         "vt220",

@@ -197,11 +197,6 @@ impl TerminalTypeCatalog {
             description: "Modern XTerm with 256-color & truecolor support",
         },
         TerminalTypeOption {
-            term_name: "xterm-direct",
-            display_name: "xterm-direct (24-bit Truecolor)",
-            description: "Native 24-bit RGB terminfo (works even without AcceptEnv COLORTERM)",
-        },
-        TerminalTypeOption {
             term_name: "xterm",
             display_name: "xterm",
             description: "Classic XTerm emulation (16 colors)",

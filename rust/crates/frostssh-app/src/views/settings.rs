@@ -231,7 +231,7 @@ pub fn show(app: &mut FrostSshApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "24-bit Truecolor renders exact RGB colors and sends COLORTERM=truecolor on new SSH sessions (for servers without AcceptEnv COLORTERM, choose TERM = xterm-direct).",
+                            "24-bit Truecolor renders exact RGB colors and sends COLORTERM=truecolor on new SSH sessions (requires AcceptEnv COLORTERM on the remote server, or `export COLORTERM=truecolor` in your shell profile).",
                         )
                         .size(11.5)
                         .color(t.text_tertiary),

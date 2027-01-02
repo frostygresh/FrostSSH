@@ -48,6 +48,8 @@ struct AnsiNormalizer {
     state: NormState,
     /// Parameter bytes accumulated after `ESC [` until the final byte (`0x40..=0x7E`).
     csi_buf: Vec<u8>,
+    /// Payload bytes accumulated after `ESC ]` (`OSC`) until `BEL` (`0x07`) or `ST` (`ESC \`).
+    osc_buf: Vec<u8>,
     /// Partial multi-byte UTF-8 sequence buffer used to decode `last_char` for `REP`.
     utf8_buf: Vec<u8>,
     /// Expected total byte length (`2..=4`) of the in-progress UTF-8 scalar, or `0` if idle.
@@ -73,6 +75,29 @@ enum NormState {
     EscCharset(u8),
     /// Inside a CSI sequence (`ESC [`), accumulating parameter/intermediate bytes until final byte.
     Csi,
+    /// Inside an OSC sequence (`ESC ]`), accumulating payload until `BEL` (`0x07`) or `ST` (`ESC \`).
+    Osc,
+    /// Saw `0x1B` inside [`NormState::Osc`]; waiting for `\` to complete `ST`.
+    OscEsc,
+}
+
+/// Terminator used by an incoming OSC query, echoed back in the terminal's response so both
+/// legacy (`BEL`-expecting) and modern (`ST`-expecting) Vim/TUI builds parse the reply cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OscTerminator {
+    /// Terminated with ASCII BEL (`0x07`).
+    Bel,
+    /// Terminated with String Terminator (`ESC \`).
+    St,
+}
+
+impl OscTerminator {
+    fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Bel => b"\x07",
+            Self::St => b"\x1b\\",
+        }
+    }
 }
 
 /// Output actions produced by [`AnsiNormalizer::feed`] in strict stream order.
@@ -83,6 +108,13 @@ enum NormAction {
     QueryCursorPosition,
     /// Remote requested `DA1` (`CSI c` / `CSI 0 c`); reply with VT220/ANSI device attributes.
     QueryDeviceAttributes,
+    /// Remote requested `DA2` (`CSI > c` / `CSI > 0 c`); reply with XTerm version attributes
+    /// so Vim/Neovim enable `OSC 10`/`11` foreground/background auto-detection.
+    QuerySecondaryDeviceAttributes,
+    /// Remote requested `OSC 10 ; ?` default foreground color.
+    QueryForegroundColor(OscTerminator),
+    /// Remote requested `OSC 11 ; ?` default background color (used by Vim for `bg=dark`/`bg=light`).
+    QueryBackgroundColor(OscTerminator),
 }
 
 impl AnsiNormalizer {
@@ -91,6 +123,7 @@ impl AnsiNormalizer {
         Self {
             state: NormState::Normal,
             csi_buf: Vec::with_capacity(64),
+            osc_buf: Vec::with_capacity(64),
             utf8_buf: Vec::with_capacity(4),
             utf8_expected: 0,
             last_char: None,
@@ -104,6 +137,7 @@ impl AnsiNormalizer {
     fn reset(&mut self) {
         self.state = NormState::Normal;
         self.csi_buf.clear();
+        self.osc_buf.clear();
         self.utf8_buf.clear();
         self.utf8_expected = 0;
         self.last_char = None;
@@ -170,6 +204,10 @@ impl AnsiNormalizer {
                         self.csi_buf.clear();
                         self.state = NormState::Csi;
                     }
+                    b']' => {
+                        self.osc_buf.clear();
+                        self.state = NormState::Osc;
+                    }
                     b'(' | b')' | b'*' | b'+' => {
                         self.state = NormState::EscCharset(b);
                     }
@@ -227,6 +265,46 @@ impl AnsiNormalizer {
                         self.state = NormState::Normal;
                     }
                 }
+                NormState::Osc => {
+                    if b == 0x07 {
+                        let payload = std::mem::take(&mut self.osc_buf);
+                        self.state = NormState::Normal;
+                        self.handle_osc(&payload, OscTerminator::Bel, &mut out, &mut actions, flush_out);
+                    } else if b == 0x1B {
+                        self.state = NormState::OscEsc;
+                    } else if self.osc_buf.len() < 512 {
+                        self.osc_buf.push(b);
+                    } else {
+                        // Large non-query OSC (e.g. OSC 52 clipboard): flush verbatim to vt100.
+                        out.extend_from_slice(b"\x1b]");
+                        out.extend_from_slice(&self.osc_buf);
+                        out.push(b);
+                        self.osc_buf.clear();
+                        self.state = NormState::Normal;
+                    }
+                }
+                NormState::OscEsc => {
+                    if b == b'\\' {
+                        let payload = std::mem::take(&mut self.osc_buf);
+                        self.state = NormState::Normal;
+                        self.handle_osc(&payload, OscTerminator::St, &mut out, &mut actions, flush_out);
+                    } else {
+                        // Aborted OSC followed by a new ESC sequence.
+                        out.extend_from_slice(b"\x1b]");
+                        out.extend_from_slice(&self.osc_buf);
+                        self.osc_buf.clear();
+                        if b == b'[' {
+                            self.csi_buf.clear();
+                            self.state = NormState::Csi;
+                        } else if b == b']' {
+                            self.state = NormState::Osc;
+                        } else {
+                            out.push(0x1B);
+                            out.push(b);
+                            self.state = NormState::Normal;
+                        }
+                    }
+                }
             }
         }
 
@@ -279,11 +357,41 @@ impl AnsiNormalizer {
         }
     }
 
+    /// Intercepts `OSC 10 ; ?` (foreground color) and `OSC 11 ; ?` (background color) queries
+    /// used by Vim/Neovim to auto-detect dark vs. light terminal themes, forwarding all other
+    /// OSC sequences (titles, hyperlinks, etc.) verbatim to `vt100`.
+    fn handle_osc<F>(
+        &self,
+        payload: &[u8],
+        term: OscTerminator,
+        out: &mut Vec<u8>,
+        actions: &mut Vec<NormAction>,
+        flush_out: F,
+    ) where
+        F: Fn(&mut Vec<u8>, &mut Vec<NormAction>),
+    {
+        match payload {
+            b"10;?" => {
+                flush_out(out, actions);
+                actions.push(NormAction::QueryForegroundColor(term));
+            }
+            b"11;?" => {
+                flush_out(out, actions);
+                actions.push(NormAction::QueryBackgroundColor(term));
+            }
+            _ => {
+                out.extend_from_slice(b"\x1b]");
+                out.extend_from_slice(payload);
+                out.extend_from_slice(term.as_bytes());
+            }
+        }
+    }
+
     /// Translates a completed CSI sequence into `vt100`-compatible bytes or a query action.
     ///
     /// Sequences carrying private parameter prefixes (`?`, `>`, `<`, `=`) are forwarded
-    /// untouched so DEC private modes (e.g. alternate screen, DECCKM, cursor visibility)
-    /// reach `vt100` unmodified.
+    /// untouched (except `DA2` `CSI > c` / `CSI > 0 c`, which is answered for Vim/XTerm
+    /// capability detection) so DEC private modes reach `vt100` unmodified.
     fn handle_csi<F>(
         &self,
         params: &[u8],
@@ -294,6 +402,13 @@ impl AnsiNormalizer {
     ) where
         F: Fn(&mut Vec<u8>, &mut Vec<NormAction>),
     {
+        // DA2 (CSI > c / CSI > 0 c) -> Secondary Device Attributes (needed by Vim before OSC 11)
+        if final_byte == b'c' && (params == b">" || params == b">0") {
+            flush_out(out, actions);
+            actions.push(NormAction::QuerySecondaryDeviceAttributes);
+            return;
+        }
+
         let has_private_prefix = params
             .first()
             .is_some_and(|&c| matches!(c, b'?' | b'>' | b'<' | b'='));
@@ -452,6 +567,16 @@ fn parse_first_param(params: &[u8], default: usize) -> usize {
     }
 }
 
+/// Formats an XTerm `OSC 10` / `OSC 11` 16-bit-per-channel color response
+/// (`\x1b]<code>;rgb:rrrr/gggg/bbbb<term>`) matching the terminator sent by the remote app.
+fn format_osc_color_reply(code: u8, color: Color32, term: OscTerminator) -> Vec<u8> {
+    let [r, g, b, _] = color.to_array();
+    let mut reply = format!("\x1b]{code};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}")
+        .into_bytes();
+    reply.extend_from_slice(term.as_bytes());
+    reply
+}
+
 /// Converts ITU T.416 / ISO-8613-6 colon-delimited SGR color subparameters
 /// (such as `38:2::r:g:b` or `48:5:idx`) into semicolon-delimited XTerm form
 /// (`38;2;r;g;b` / `48;5;idx`) understood by `vt100` 0.15.
@@ -520,6 +645,10 @@ pub struct TerminalEmulatorWidget {
     scroll_accum_y: f32,
     /// Fractional horizontal scroll accumulator (in logical pixels) for wheel/trackpad ticks.
     scroll_accum_x: f32,
+    /// Active terminal theme foreground color reported in response to `OSC 10 ; ?`.
+    palette_fg: Color32,
+    /// Active terminal theme background color reported in response to `OSC 11 ; ?`.
+    palette_bg: Color32,
 }
 
 impl TerminalEmulatorWidget {
@@ -528,6 +657,7 @@ impl TerminalEmulatorWidget {
     pub fn new(cols: u16, rows: u16, scrollback_limit: usize) -> Self {
         let safe_cols = cols.max(20);
         let safe_rows = rows.max(5);
+        let default_palette = TerminalPalette::by_name("Frost Dark");
         Self {
             parser: vt100::Parser::new(safe_rows, safe_cols, scrollback_limit),
             normalizer: AnsiNormalizer::new(),
@@ -542,7 +672,16 @@ impl TerminalEmulatorWidget {
             last_mouse_cell: None,
             scroll_accum_y: 0.0,
             scroll_accum_x: 0.0,
+            palette_fg: default_palette.foreground,
+            palette_bg: default_palette.background,
         }
+    }
+
+    /// Updates the foreground and background colors reported to remote apps querying
+    /// `OSC 10 ; ?` / `OSC 11 ; ?` (so Vim/Neovim automatically detect dark vs. light themes).
+    pub fn set_palette_colors(&mut self, fg: Color32, bg: Color32) {
+        self.palette_fg = fg;
+        self.palette_bg = bg;
     }
 
     /// Returns the current terminal width in character columns.
@@ -598,6 +737,17 @@ impl TerminalEmulatorWidget {
                 NormAction::QueryDeviceAttributes => {
                     // Advertise a VT220-class terminal (`62`) with ANSI color (`22`).
                     replies.extend_from_slice(b"\x1b[?62;22c");
+                }
+                NormAction::QuerySecondaryDeviceAttributes => {
+                    // Advertise XTerm-compatible secondary attributes (patch 380) so Vim/Neovim
+                    // query `OSC 10`/`11` for dark/light theme auto-detection.
+                    replies.extend_from_slice(b"\x1b[>41;380;0c");
+                }
+                NormAction::QueryForegroundColor(term) => {
+                    replies.extend_from_slice(&format_osc_color_reply(10, self.palette_fg, term));
+                }
+                NormAction::QueryBackgroundColor(term) => {
+                    replies.extend_from_slice(&format_osc_color_reply(11, self.palette_bg, term));
                 }
             }
         }
@@ -747,6 +897,8 @@ impl TerminalEmulatorWidget {
         allow_input: bool,
     ) -> TerminalWidgetOutput {
         let mut out = TerminalWidgetOutput::default();
+        self.palette_fg = palette.foreground;
+        self.palette_bg = palette.background;
 
         let available = ui.available_size();
         let size = Vec2::new(available.x.max(200.0), available.y.max(120.0));
@@ -2353,5 +2505,35 @@ mod tests {
             palette.resolve_color(vt100::Color::Rgb(215, 95, 135), true, false),
             Color32::from_rgb(215, 95, 135)
         );
+    }
+
+    #[test]
+    fn vim_da2_and_osc_10_11_color_queries_return_active_theme_colors() {
+        let mut w = TerminalEmulatorWidget::new(80, 24, 500);
+
+        // DA2 (`CSI > c` and `CSI > 0 c`) tells Vim the terminal is XTerm-compatible.
+        assert_eq!(w.process_bytes(b"\x1b[>c"), b"\x1b[>41;380;0c");
+        assert_eq!(w.process_bytes(b"\x1b[>0c"), b"\x1b[>41;380;0c");
+
+        // Frost Dark (`#e6edf3` fg, `#0d1117` bg) with BEL terminator split across SSH packets.
+        let mut reply = w.process_bytes(b"\x1b]10;");
+        reply.extend(w.process_bytes(b"?\x07\x1b]11;?\x07"));
+        assert_eq!(
+            reply,
+            b"\x1b]10;rgb:e6e6/eded/f3f3\x07\x1b]11;rgb:0d0d/1111/1717\x07"
+        );
+
+        // Switching to Frost Light (`#1e293b` fg, `#f8fafc` bg) with ST terminator (`ESC \`).
+        let light = TerminalPalette::by_name("Frost Light");
+        w.set_palette_colors(light.foreground, light.background);
+        assert_eq!(
+            w.process_bytes(b"\x1b]11;?\x1b\\"),
+            b"\x1b]11;rgb:f8f8/fafa/fcfc\x1b\\"
+        );
+
+        // Non-query OSC (window title) passes through cleanly without emitting replies or visible text.
+        assert!(w.process_bytes(b"\x1b]0;vim /etc/resolv.conf\x07ok").is_empty());
+        w.select_line_at(0);
+        assert_eq!(w.selected_text().as_deref(), Some("ok"));
     }
 }
